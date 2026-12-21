@@ -69,8 +69,36 @@ jobs:
         with:
           version: '6.8.*'
           cache: true
-      - name: Install LibRaw and LibTIFF
+      - name: Install LibRaw and LibTIFF (Homebrew)
+        if: matrix.arch == 'arm64'
         run: brew install libraw libtiff
+      # Homebrew would build these and their build tools from source on an
+      # Intel Mac (cmake alone takes over 20 minutes). They are built here
+      # instead, into the folders build_macos.sh looks in, and kept.
+      - name: Restore LibRaw and LibTIFF (Intel)
+        if: matrix.arch == 'x86_64'
+        id: intel-libs
+        uses: actions/cache@v5
+        with:
+          path: |
+            /usr/local/opt/libraw
+            /usr/local/opt/libtiff
+          key: macos-intel-libraw-0.21.4-tiff-4.7.1-v1
+      - name: Build LibRaw and LibTIFF (Intel)
+        if: matrix.arch == 'x86_64' && steps.intel-libs.outputs.cache-hit != 'true'
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          mkdir -p "$RUNNER_TEMP/libs" && cd "$RUNNER_TEMP/libs"
+          curl -fsSL -o tiff.tar.gz https://download.osgeo.org/libtiff/tiff-4.7.1.tar.gz
+          curl -fsSL -o libraw.tar.gz https://www.libraw.org/data/LibRaw-0.21.4.tar.gz
+          tar xzf tiff.tar.gz && tar xzf libraw.tar.gz
+          (cd tiff-4.7.1 && ./configure --prefix=/usr/local/opt/libtiff --disable-static \
+             --disable-webp --disable-zstd --disable-lzma --disable-jbig --disable-lerc \
+             --disable-libdeflate --disable-jpeg \
+           && make -j4 && sudo make install)
+          (cd LibRaw-0.21.4 && ./configure --prefix=/usr/local/opt/libraw --disable-static \
+             --disable-examples --disable-jpeg --disable-jasper --disable-lcms --disable-openmp \
+           && make -j4 && sudo make install)
       - name: Build and package
         run: ./build_macos.sh package
       - uses: actions/upload-artifact@v7
