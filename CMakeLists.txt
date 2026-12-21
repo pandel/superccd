@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(superccd2dng VERSION 2.2.0 LANGUAGES CXX)
+project(superccd2dng VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,7 +8,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
-  set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS version" FORCE)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 
 find_package(Qt6 COMPONENTS Widgets REQUIRED)
@@ -98,6 +98,14 @@ set(SOURCES
     src/HistogramWidget.cpp
     src/WaveformWidget.cpp
     src/ExposureToolsWindow.cpp
+    src/ImageCatalog.cpp
+    src/CatalogPanel.cpp
+    src/FolderPanel.cpp
+    src/ImagePropertiesWindow.cpp
+    src/ManualWindow.cpp
+    src/PreviewLibrary.cpp
+    src/RawTherapeeLink.cpp
+    src/ThumbnailTileDelegate.cpp
     resources/app_resources.qrc
 )
 

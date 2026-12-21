@@ -1,3 +1,43 @@
+superccd2dng (2.3.0) stable; urgency=low
+
+  * Add a single-window layout with folders and image list, preview, and
+    exposure tools above the settings; View menu switches to separate windows
+  * Add a preview library: known folders are listed without opening the raw
+    files, and developed images show their result in the list and the grid
+  * Add a catalog with keywords, ratings and color labels, taken over once
+    from XMP files, edited beside the image grid, and a search across folders
+  * Mark images that are no longer in their folder in the image grid, and add
+    a check that removes library entries of images that are gone or changed
+  * Add an image grid with four tile sizes as alternative to the preview
+  * Add a compare view of original and edited image, side by side or with a
+    draggable split line, also against the camera JPEG
+  * Follow the listed folder: new files appear, deleted files disappear
+  * Add an image properties window (right-click an image) with file, camera,
+    exposure, lens, and raw data, and all tags from macOS and exiftool
+  * Add the manual to the application under Help > Manual
+  * Sharpen in image pixels, so the preview shows it alike at every zoom, and
+    add a Gaussian sharpening mask with an adjustable radius
+  * Center the preview on a dark surround
+  * Keep the develop settings of an image in a sidecar file next to it
+    (DSCF5577.superccd), written on change and marked in the image list
+  * Render the preview and the scopes in the background, so the window stays
+    usable
+  * Show a new preview before its noise reduction is done, and keep the
+    previews of the images shown last in memory
+  * Keep image size and position when switching the preview method
+  * Keep the mouse wheel from changing controls in the settings column
+  * macOS build script: find Qt 6 outside the qt@6 Homebrew keg
+  * Open the converted DNG in RawTherapee when it is installed, and install
+    the included RawTherapee profile from the Tools menu
+  * Remember the output folder, and optionally write converted files next to
+    the image they are made from
+  * Develop the next image of the list in advance, and render the visible
+    part of the preview and load the camera JPEG in the background
+  * Add a Catalog entry beside the volumes that shows all images of the
+    catalog in the grid, with tiles that load their pictures while in view
+
+ -- Eduardo Anibarro <anibarro@example.com>  Mon, 21 Dec 2026 16:00:00 +0100
+
 superccd2dng (2.2.0) stable; urgency=low
 
   * Rebuild clipped F200EXR highlights from the raw photosites before the

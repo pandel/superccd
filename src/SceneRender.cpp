@@ -553,18 +553,31 @@ void buildMips(SceneImage &scene)
 
 } // namespace
 
+namespace {
+// Below this width the Gaussian mask is next to nothing but its center.
+constexpr double kSmallestGaussianSigma = 0.2;
+}
+
+int sharpenMargin(double gaussianSigma)
+{
+    return gaussianSigma > 0.0 ? std::max(1, static_cast<int>(std::ceil(3.0 * gaussianSigma))) : 1;
+}
+
 void sharpenDisplayRgb(uint16_t *pixels,
                        int width,
                        int height,
                        size_t strideValues,
                        double amount,
-                       const float *noiseCodes)
+                       const float *noiseCodes,
+                       double strengthScale,
+                       double gaussianSigma)
 {
     if (amount <= 0.0 || width < 2 || height < 2) {
         return;
     }
     const double normalized = std::clamp(amount, 0.0, 100.0) / 100.0;
-    const float strength = static_cast<float>(normalized * (1.0 + normalized * normalized));
+    const float strength =
+        static_cast<float>(normalized * (1.0 + normalized * normalized) * strengthScale);
 
     std::vector<float> luma(static_cast<size_t>(width) * static_cast<size_t>(height));
     parallel::forRows(height, 16, [&](int y, unsigned) {
@@ -574,6 +587,57 @@ void sharpenDisplayRgb(uint16_t *pixels,
             out[x] = (77.0f * row[x * 4] + 150.0f * row[x * 4 + 1] + 29.0f * row[x * 4 + 2]) / 256.0f;
         }
     });
+
+    // The Gaussian mask: the blurred luminance, in two one-dimensional passes.
+    // A width far below a pixel leaves nothing to compare with.
+    std::vector<float> blurred;
+    if (gaussianSigma > 0.0) {
+        if (gaussianSigma < kSmallestGaussianSigma) {
+            return;
+        }
+        const int reach = sharpenMargin(gaussianSigma);
+        std::vector<float> weights(static_cast<size_t>(reach) + 1);
+        float sum = 0.0f;
+        for (int i = 0; i <= reach; ++i) {
+            weights[static_cast<size_t>(i)] =
+                static_cast<float>(std::exp(-0.5 * i * i / (gaussianSigma * gaussianSigma)));
+            sum += weights[static_cast<size_t>(i)] * (i == 0 ? 1.0f : 2.0f);
+        }
+        for (float &weight : weights) {
+            weight /= sum;
+        }
+        std::vector<float> horizontal(luma.size());
+        parallel::forRows(height, 16, [&](int y, unsigned) {
+            const float *row = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            float *out = horizontal.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                float value = row[x] * weights[0];
+                for (int i = 1; i <= reach; ++i) {
+                    value += (row[std::max(x - i, 0)] + row[std::min(x + i, width - 1)])
+                        * weights[static_cast<size_t>(i)];
+                }
+                out[x] = value;
+            }
+        });
+        blurred.resize(luma.size());
+        parallel::forRows(height, 16, [&](int y, unsigned) {
+            float *out = blurred.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                float value = horizontal[static_cast<size_t>(y) * static_cast<size_t>(width)
+                                         + static_cast<size_t>(x)] * weights[0];
+                for (int i = 1; i <= reach; ++i) {
+                    const size_t up = static_cast<size_t>(std::max(y - i, 0)) * static_cast<size_t>(width);
+                    const size_t down =
+                        static_cast<size_t>(std::min(y + i, height - 1)) * static_cast<size_t>(width);
+                    value += (horizontal[up + static_cast<size_t>(x)]
+                              + horizontal[down + static_cast<size_t>(x)])
+                        * weights[static_cast<size_t>(i)];
+                }
+                out[x] = value;
+            }
+        });
+    }
+    const float *blurredData = blurred.empty() ? nullptr : blurred.data();
 
     parallel::forRows(height, 16, [&](int y, unsigned) {
         const float *current = luma.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
@@ -585,7 +649,10 @@ void sharpenDisplayRgb(uint16_t *pixels,
         for (int x = 0; x < width; ++x) {
             const float left = current[std::max(x - 1, 0)];
             const float right = current[std::min(x + 1, width - 1)];
-            const float difference = current[x] - (above[x] + below[x] + left + right) * 0.25f;
+            const float difference = blurredData
+                ? current[x] - blurredData[static_cast<size_t>(y) * static_cast<size_t>(width)
+                                           + static_cast<size_t>(x)]
+                : current[x] - (above[x] + below[x] + left + right) * 0.25f;
             float detail = difference * strength;
             if (noiseRow && noiseRow[x] > 0.0f) {
                 // A soft fade rather than a threshold: a hard cut flattens fine
@@ -685,6 +752,7 @@ bool EditParams::operator==(const EditParams &other) const
            whites == other.whites && blacks == other.blacks && gamma == other.gamma &&
            vibrance == other.vibrance && saturation == other.saturation &&
            sharpenAmount == other.sharpenAmount &&
+           sharpenGaussian == other.sharpenGaussian && sharpenRadius == other.sharpenRadius &&
            reconstructHighlights == other.reconstructHighlights &&
            reconstructThreshold == other.reconstructThreshold &&
            reconstructNeutralize == other.reconstructNeutralize;
@@ -1179,25 +1247,107 @@ void SceneRenderer::render(double sourceX,
         return;
     }
 
-    // One extra pixel on each side gives the kernel real neighbors, so a tile of
-    // the view sharpens exactly like the same area of a full render.
+    // Sharpening belongs to the image, not to the screen: its kernel is one
+    // image pixel wide, so the view has to show the same sharpening at every
+    // zoom, as a full-size export shows it.
     const double stepX = sourceWidth / outWidth;
     const double stepY = sourceHeight / outHeight;
-    const int paddedWidth = outWidth + 2;
-    const int paddedHeight = outHeight + 2;
+    const double zoom = 1.0 / std::max(stepX, stepY);
+    if (zoom > 1.0 + 1e-6) {
+        renderMagnifiedSharp(sourceX, sourceY, sourceWidth, sourceHeight, outWidth, outHeight,
+                             output, strideValues);
+        return;
+    }
+    // Reduced view: each output pixel stands for several image pixels, and the
+    // fine detail the pass lifts is mostly averaged away. Sharpening the
+    // image and reducing it afterwards would be exact but costs a full-size
+    // render for every repaint, so the pass runs at view size with a strength
+    // that falls with the zoom. The exponent is fitted to how much of the
+    // sharpening of a full-size render is left after reducing it (measured at
+    // 25%, 35% and 50%).
+    constexpr double kReducedViewExponent = 1.6;
+    // The Gaussian mask needs no such fit: its width simply shrinks with the
+    // view, down to nothing when it falls far below a pixel.
+    const double sigma = m_params.sharpenGaussian
+        ? m_params.sharpenRadius * m_scene.detailScale * std::min(zoom, 1.0) : 0.0;
+    const double strengthScale = !m_params.sharpenGaussian && zoom < 1.0 - 1e-6
+        ? std::pow(zoom, kReducedViewExponent) : 1.0;
+
+    // A margin on each side gives the kernel real neighbors, so a tile of the
+    // view sharpens exactly like the same area of a full render.
+    const int margin = sharpenMargin(sigma);
+    const int paddedWidth = outWidth + 2 * margin;
+    const int paddedHeight = outHeight + 2 * margin;
     const size_t paddedStride = static_cast<size_t>(paddedWidth) * 4;
     std::vector<uint16_t> padded(paddedStride * static_cast<size_t>(paddedHeight));
     std::vector<float> noise(static_cast<size_t>(paddedWidth) * static_cast<size_t>(paddedHeight));
-    renderPlain(sourceX - stepX, sourceY - stepY,
-                sourceWidth + 2.0 * stepX, sourceHeight + 2.0 * stepY,
+    renderPlain(sourceX - margin * stepX, sourceY - margin * stepY,
+                sourceWidth + 2.0 * margin * stepX, sourceHeight + 2.0 * margin * stepY,
                 paddedWidth, paddedHeight, padded.data(), paddedStride, noise.data());
     sharpenDisplayRgb(padded.data(), paddedWidth, paddedHeight, paddedStride,
-                      m_params.sharpenAmount, noise.data());
+                      m_params.sharpenAmount, noise.data(), strengthScale, sigma);
     for (int y = 0; y < outHeight; ++y) {
-        std::copy_n(padded.data() + static_cast<size_t>(y + 1) * paddedStride + 4,
+        std::copy_n(padded.data() + static_cast<size_t>(y + margin) * paddedStride
+                        + static_cast<size_t>(margin) * 4,
                     static_cast<size_t>(outWidth) * 4,
                     output + static_cast<size_t>(y) * strideValues);
     }
+}
+
+void SceneRenderer::renderMagnifiedSharp(double sourceX,
+                                         double sourceY,
+                                         double sourceWidth,
+                                         double sourceHeight,
+                                         int outWidth,
+                                         int outHeight,
+                                         uint16_t *output,
+                                         size_t strideValues) const
+{
+    // The image pixels under the view, with a margin for the sharpening
+    // kernel and for the interpolation below.
+    const double sigma =
+        m_params.sharpenGaussian ? m_params.sharpenRadius * m_scene.detailScale : 0.0;
+    const int kMargin = sharpenMargin(sigma) + 1;
+    const int left = static_cast<int>(std::floor(sourceX)) - kMargin;
+    const int top = static_cast<int>(std::floor(sourceY)) - kMargin;
+    const int nativeWidth = static_cast<int>(std::ceil(sourceX + sourceWidth)) + kMargin - left;
+    const int nativeHeight = static_cast<int>(std::ceil(sourceY + sourceHeight)) + kMargin - top;
+    const size_t nativeStride = static_cast<size_t>(nativeWidth) * 4;
+    std::vector<uint16_t> native(nativeStride * static_cast<size_t>(nativeHeight));
+    std::vector<float> noise(static_cast<size_t>(nativeWidth) * static_cast<size_t>(nativeHeight));
+    renderPlain(left, top, nativeWidth, nativeHeight, nativeWidth, nativeHeight,
+                native.data(), nativeStride, noise.data());
+    sharpenDisplayRgb(native.data(), nativeWidth, nativeHeight, nativeStride,
+                      m_params.sharpenAmount, noise.data(), 1.0, sigma);
+
+    // Enlarged with the same pixel centers and the same bilinear weights as
+    // renderPlain uses.
+    const double stepX = sourceWidth / outWidth;
+    const double stepY = sourceHeight / outHeight;
+    parallel::forRows(outHeight, 16, [&](int y, unsigned) {
+        const double nativeY = sourceY + (y + 0.5) * stepY - 0.5 - top;
+        const int y0 = std::clamp(static_cast<int>(std::floor(nativeY)), 0, nativeHeight - 1);
+        const int y1 = std::min(y0 + 1, nativeHeight - 1);
+        const float fy = static_cast<float>(std::clamp(nativeY - y0, 0.0, 1.0));
+        const uint16_t *row0 = native.data() + static_cast<size_t>(y0) * nativeStride;
+        const uint16_t *row1 = native.data() + static_cast<size_t>(y1) * nativeStride;
+        uint16_t *out = output + static_cast<size_t>(y) * strideValues;
+        for (int x = 0; x < outWidth; ++x) {
+            const double nativeX = sourceX + (x + 0.5) * stepX - 0.5 - left;
+            const int x0 = std::clamp(static_cast<int>(std::floor(nativeX)), 0, nativeWidth - 1);
+            const int x1 = std::min(x0 + 1, nativeWidth - 1);
+            const float fx = static_cast<float>(std::clamp(nativeX - x0, 0.0, 1.0));
+            for (int channel = 0; channel < 3; ++channel) {
+                const float upper = row0[x0 * 4 + channel]
+                    + (row0[x1 * 4 + channel] - row0[x0 * 4 + channel]) * fx;
+                const float lower = row1[x0 * 4 + channel]
+                    + (row1[x1 * 4 + channel] - row1[x0 * 4 + channel]) * fx;
+                out[x * 4 + channel] =
+                    static_cast<uint16_t>(std::clamp(upper + (lower - upper) * fy + 0.5f, 0.0f, 65535.0f));
+            }
+            out[x * 4 + 3] = 65535;
+        }
+    });
 }
 
 void SceneRenderer::renderPlain(double sourceX,

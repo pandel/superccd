@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QLocale>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QDir>
@@ -114,6 +115,315 @@ CFURLRef createFileUrl(const QString &path)
                                                    reinterpret_cast<const UInt8 *>(utf8Path.constData()),
                                                    static_cast<CFIndex>(utf8Path.size()),
                                                    false);
+}
+
+// Text for one ImageIO property value. Dictionaries are handled by the caller.
+QString imagePropertyText(CFTypeRef value)
+{
+    if (!value) {
+        return QString();
+    }
+    const CFTypeID type = CFGetTypeID(value);
+    if (type == CFStringGetTypeID()) {
+        return QString::fromCFString(static_cast<CFStringRef>(value));
+    }
+    if (type == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? QStringLiteral("Yes")
+                                                                   : QStringLiteral("No");
+    }
+    if (type == CFNumberGetTypeID()) {
+        const CFNumberRef number = static_cast<CFNumberRef>(value);
+        if (CFNumberIsFloatType(number)) {
+            double real = 0.0;
+            CFNumberGetValue(number, kCFNumberDoubleType, &real);
+            return QString::number(real, 'g', 6);
+        }
+        long long integer = 0;
+        CFNumberGetValue(number, kCFNumberLongLongType, &integer);
+        return QString::number(integer);
+    }
+    if (type == CFArrayGetTypeID()) {
+        const CFArrayRef array = static_cast<CFArrayRef>(value);
+        constexpr CFIndex kMaximumShown = 16;
+        const CFIndex count = CFArrayGetCount(array);
+        QStringList parts;
+        for (CFIndex i = 0; i < std::min(count, kMaximumShown); ++i) {
+            parts.append(imagePropertyText(CFArrayGetValueAtIndex(array, i)));
+        }
+        if (count > kMaximumShown) {
+            parts.append(QStringLiteral("..."));
+        }
+        return parts.join(QStringLiteral(", "));
+    }
+    if (type == CFDataGetTypeID()) {
+        return QStringLiteral("%1 bytes").arg(CFDataGetLength(static_cast<CFDataRef>(value)));
+    }
+    return QString();
+}
+
+// Plain text for the EXIF flash value, which is a set of bit fields.
+QString describeFlash(int value)
+{
+    QStringList parts;
+    if (value & 0x20) {
+        parts.append(QStringLiteral("No flash function"));
+    } else {
+        parts.append((value & 0x01) ? QStringLiteral("Fired") : QStringLiteral("Did not fire"));
+    }
+    switch ((value >> 3) & 0x03) {
+    case 1: parts.append(QStringLiteral("forced on")); break;
+    case 2: parts.append(QStringLiteral("forced off")); break;
+    case 3: parts.append(QStringLiteral("auto")); break;
+    default: break;
+    }
+    if (value & 0x40) {
+        parts.append(QStringLiteral("red-eye reduction"));
+    }
+    switch ((value >> 1) & 0x03) {
+    case 2: parts.append(QStringLiteral("return light not detected")); break;
+    case 3: parts.append(QStringLiteral("return light detected")); break;
+    default: break;
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
+// ImageIO reports EXIF and TIFF values as the numbers stored in the file.
+// This puts the meaning of the common ones in front: "Aperture priority (3)".
+// Other values are returned unchanged.
+QString describeImageTag(const QString &group, const QString &name, const QString &text)
+{
+    struct Code {
+        int value;
+        const char *meaning;
+    };
+    struct Table {
+        const char *group; // nullptr: any group
+        const char *name;
+        std::vector<Code> codes;
+    };
+    static const std::vector<Table> tables = {
+        {"Exif", "ExposureProgram",
+         {{0, "Not defined"}, {1, "Manual"}, {2, "Program"}, {3, "Aperture priority"},
+          {4, "Shutter priority"}, {5, "Creative program"}, {6, "Action program"},
+          {7, "Portrait mode"}, {8, "Landscape mode"}}},
+        {"Exif", "MeteringMode",
+         {{0, "Unknown"}, {1, "Average"}, {2, "Center-weighted average"}, {3, "Spot"},
+          {4, "Multi-spot"}, {5, "Multi-segment"}, {6, "Partial"}, {255, "Other"}}},
+        {"Exif", "LightSource",
+         {{0, "Unknown"}, {1, "Daylight"}, {2, "Fluorescent"}, {3, "Tungsten"}, {4, "Flash"},
+          {9, "Fine weather"}, {10, "Cloudy"}, {11, "Shade"}, {12, "Daylight fluorescent"},
+          {13, "Day white fluorescent"}, {14, "Cool white fluorescent"},
+          {15, "White fluorescent"}, {17, "Standard light A"}, {18, "Standard light B"},
+          {19, "Standard light C"}, {20, "D55"}, {21, "D65"}, {22, "D75"}, {23, "D50"},
+          {24, "ISO studio tungsten"}, {255, "Other"}}},
+        {"Exif", "ColorSpace", {{1, "sRGB"}, {2, "Adobe RGB"}, {65535, "Uncalibrated"}}},
+        {"Exif", "ExposureMode", {{0, "Auto"}, {1, "Manual"}, {2, "Auto bracket"}}},
+        {"Exif", "WhiteBalance", {{0, "Auto"}, {1, "Manual"}}},
+        {"Exif", "SceneCaptureType",
+         {{0, "Standard"}, {1, "Landscape"}, {2, "Portrait"}, {3, "Night scene"}}},
+        {"Exif", "Contrast", {{0, "Normal"}, {1, "Soft"}, {2, "Hard"}}},
+        {"Exif", "Saturation", {{0, "Normal"}, {1, "Low"}, {2, "High"}}},
+        {"Exif", "Sharpness", {{0, "Normal"}, {1, "Soft"}, {2, "Hard"}}},
+        {"Exif", "CustomRendered", {{0, "Normal process"}, {1, "Custom process"}}},
+        {"Exif", "FileSource",
+         {{1, "Film scanner"}, {2, "Reflection print scanner"}, {3, "Digital camera"}}},
+        {"Exif", "SceneType", {{1, "Directly photographed"}}},
+        {"Exif", "SensingMethod",
+         {{1, "Not defined"}, {2, "One-chip color area sensor"},
+          {3, "Two-chip color area sensor"}, {4, "Three-chip color area sensor"},
+          {5, "Color sequential area sensor"}, {7, "Trilinear sensor"},
+          {8, "Color sequential linear sensor"}}},
+        {"Exif", "GainControl",
+         {{0, "None"}, {1, "Low gain up"}, {2, "High gain up"}, {3, "Low gain down"},
+          {4, "High gain down"}}},
+        {"Exif", "SubjectDistRange",
+         {{0, "Unknown"}, {1, "Macro"}, {2, "Close"}, {3, "Distant"}}},
+        {"Exif", "SensitivityType",
+         {{0, "Unknown"}, {1, "Standard output sensitivity"},
+          {2, "Recommended exposure index"}, {3, "ISO speed"}}},
+        {nullptr, "Orientation",
+         {{1, "Normal"}, {2, "Mirrored horizontally"}, {3, "Rotated 180"},
+          {4, "Mirrored vertically"}, {5, "Mirrored horizontally, rotated 270 CW"},
+          {6, "Rotated 90 CW"}, {7, "Mirrored horizontally, rotated 90 CW"},
+          {8, "Rotated 270 CW"}}},
+        {"TIFF", "ResolutionUnit", {{1, "None"}, {2, "Inch"}, {3, "Centimeter"}}},
+        {"Exif", "FocalPlaneResolutionUnit", {{1, "None"}, {2, "Inch"}, {3, "Centimeter"}}},
+        {"TIFF", "Compression",
+         {{1, "Uncompressed"}, {5, "LZW"}, {6, "JPEG (old style)"}, {7, "JPEG"},
+          {8, "Deflate"}, {32773, "PackBits"}}},
+        {"TIFF", "PhotometricInterpretation",
+         {{0, "White is zero"}, {1, "Black is zero"}, {2, "RGB"}, {3, "Palette"},
+          {5, "CMYK"}, {6, "YCbCr"}, {32803, "Color filter array"}, {34892, "Linear raw"}}},
+    };
+
+    const auto withCode = [&text](const QString &meaning) {
+        return QStringLiteral("%1 (%2)").arg(meaning, text);
+    };
+
+    bool isInteger = false;
+    const int code = text.toInt(&isInteger);
+    if (isInteger) {
+        for (const Table &table : tables) {
+            if (name != QLatin1String(table.name)
+                || (table.group && group != QLatin1String(table.group))) {
+                continue;
+            }
+            for (const Code &entry : table.codes) {
+                if (entry.value == code) {
+                    return withCode(QString::fromLatin1(entry.meaning));
+                }
+            }
+            return text;
+        }
+    }
+    if (group != QLatin1String("Exif")) {
+        return text;
+    }
+    if (name == QLatin1String("Flash") && isInteger) {
+        return withCode(describeFlash(code));
+    }
+
+    bool isNumber = false;
+    const double number = text.toDouble(&isNumber);
+    if (isNumber) {
+        if (name == QLatin1String("ExposureTime") && number > 0.0) {
+            return number >= 1.0 ? QStringLiteral("%1 s").arg(QString::number(number, 'g', 4))
+                                 : QStringLiteral("1/%1 s").arg(std::lround(1.0 / number));
+        }
+        if (name == QLatin1String("FNumber")) {
+            return QStringLiteral("f/%1").arg(QString::number(number, 'g', 3));
+        }
+        if (name == QLatin1String("FocalLength") || name == QLatin1String("FocalLenIn35mmFilm")) {
+            return QStringLiteral("%1 mm").arg(QString::number(number, 'g', 4));
+        }
+        if (name == QLatin1String("ExposureBiasValue")) {
+            return QStringLiteral("%1 EV").arg(QString::number(number, 'f', 2));
+        }
+        // APEX values: the f-number is 2^(Av/2), the time 2^-Tv seconds.
+        if (name == QLatin1String("ApertureValue") || name == QLatin1String("MaxApertureValue")) {
+            return withCode(
+                QStringLiteral("f/%1").arg(QString::number(std::pow(2.0, number / 2.0), 'f', 1)));
+        }
+        if (name == QLatin1String("ShutterSpeedValue")) {
+            const double seconds = std::pow(2.0, -number);
+            return withCode(seconds >= 1.0
+                                ? QStringLiteral("%1 s").arg(QString::number(seconds, 'g', 3))
+                                : QStringLiteral("1/%1 s").arg(std::lround(1.0 / seconds)));
+        }
+    }
+    const QStringList parts = text.split(QStringLiteral(", "));
+    if ((name == QLatin1String("ExifVersion") || name == QLatin1String("FlashPixVersion"))
+        && parts.size() > 1) {
+        return parts.first() + QLatin1Char('.') + parts.mid(1).join(QString());
+    }
+    if (name == QLatin1String("ComponentsConfiguration")) {
+        static const char *const components[] = {"-", "Y", "Cb", "Cr", "R", "G", "B"};
+        QStringList names;
+        for (const QString &part : parts) {
+            const int component = part.toInt();
+            names.append(component >= 0 && component <= 6
+                             ? QString::fromLatin1(components[component])
+                             : part);
+        }
+        return names.join(QStringLiteral(", "));
+    }
+    return text;
+}
+
+// Adds the entries of an ImageIO property dictionary to a group, sorted by
+// name. Nested dictionaries are flattened with a "Parent." prefix.
+void collectImageProperties(CFDictionaryRef dictionary,
+                            const QString &prefix,
+                            QList<QPair<QString, QString>> &items)
+{
+    const CFIndex count = CFDictionaryGetCount(dictionary);
+    std::vector<const void *> keys(static_cast<size_t>(count));
+    std::vector<const void *> values(static_cast<size_t>(count));
+    CFDictionaryGetKeysAndValues(dictionary, keys.data(), values.data());
+    for (CFIndex i = 0; i < count; ++i) {
+        const CFTypeRef key = static_cast<CFTypeRef>(keys[static_cast<size_t>(i)]);
+        const CFTypeRef value = static_cast<CFTypeRef>(values[static_cast<size_t>(i)]);
+        if (CFGetTypeID(key) != CFStringGetTypeID()) {
+            continue;
+        }
+        const QString name = prefix + QString::fromCFString(static_cast<CFStringRef>(key));
+        if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+            collectImageProperties(static_cast<CFDictionaryRef>(value),
+                                   name + QLatin1Char('.'), items);
+        } else {
+            const QString text = imagePropertyText(value);
+            if (!text.isEmpty()) {
+                items.append({name, text});
+            }
+        }
+    }
+}
+
+// The metadata macOS reads from the file itself: one group per ImageIO
+// dictionary (Exif, TIFF, ExifAux, GPS, maker notes...), and "Image" for the
+// values outside of them.
+void appendImageIOProperties(const QString &path,
+                             QList<SuperCCDProcessor::ImagePropertyGroup> &groups)
+{
+    CFURLRef url = createFileUrl(path);
+    if (!url) {
+        return;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithURL(url, nullptr);
+    CFRelease(url);
+    if (!source) {
+        return;
+    }
+    CFDictionaryRef properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr);
+    CFRelease(source);
+    if (!properties) {
+        return;
+    }
+
+    QList<SuperCCDProcessor::ImagePropertyGroup> found;
+    SuperCCDProcessor::ImagePropertyGroup image{QStringLiteral("Tags: Image"), {}};
+    const CFIndex count = CFDictionaryGetCount(properties);
+    std::vector<const void *> keys(static_cast<size_t>(count));
+    std::vector<const void *> values(static_cast<size_t>(count));
+    CFDictionaryGetKeysAndValues(properties, keys.data(), values.data());
+    for (CFIndex i = 0; i < count; ++i) {
+        const CFTypeRef key = static_cast<CFTypeRef>(keys[static_cast<size_t>(i)]);
+        const CFTypeRef value = static_cast<CFTypeRef>(values[static_cast<size_t>(i)]);
+        if (CFGetTypeID(key) != CFStringGetTypeID()) {
+            continue;
+        }
+        QString name = QString::fromCFString(static_cast<CFStringRef>(key));
+        if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+            // ImageIO names its dictionaries "{Exif}", "{TIFF}"...
+            name.remove(QLatin1Char('{')).remove(QLatin1Char('}'));
+            SuperCCDProcessor::ImagePropertyGroup group{QStringLiteral("Tags: %1").arg(name), {}};
+            collectImageProperties(static_cast<CFDictionaryRef>(value), QString(), group.items);
+            if (!group.items.isEmpty()) {
+                found.append(group);
+            }
+        } else {
+            const QString text = imagePropertyText(value);
+            if (!text.isEmpty()) {
+                image.items.append({name, text});
+            }
+        }
+    }
+    CFRelease(properties);
+
+    if (!image.items.isEmpty()) {
+        found.append(image);
+    }
+    std::sort(found.begin(), found.end(),
+              [](const auto &a, const auto &b) { return a.title < b.title; });
+    for (SuperCCDProcessor::ImagePropertyGroup &group : found) {
+        std::sort(group.items.begin(), group.items.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        const QString groupName = group.title.mid(QStringLiteral("Tags: ").size());
+        for (auto &item : group.items) {
+            item.second = describeImageTag(groupName, item.first, item.second);
+        }
+        groups.append(group);
+    }
 }
 
 void setDictionaryString(CFMutableDictionaryRef dictionary, const CFStringRef key, const QString &value)
@@ -2440,6 +2750,252 @@ bool SuperCCDProcessor::readMetadata(const QString &inputPath,
     return true;
 }
 
+bool SuperCCDProcessor::readListMetadata(const QString &inputPath,
+                                         SuperCCDMetadata &metadata,
+                                         QString *error)
+{
+    metadata = SuperCCDMetadata{};
+    if (isF200ExrRaw(inputPath)) {
+        return superccd::f200exr::readListInfo(inputPath, metadata, nullptr, error);
+    }
+    LibRaw raw;
+    const int result = raw.open_file(inputPath.toUtf8().constData());
+    if (result != LIBRAW_SUCCESS) {
+        if (error) {
+            *error = QString::fromUtf8(libraw_strerror(result));
+        }
+        return false;
+    }
+    populateBasicMetadata(raw, metadata);
+    raw.recycle();
+    return true;
+}
+
+QList<SuperCCDProcessor::ImagePropertyGroup> SuperCCDProcessor::readImageProperties(
+    const QString &inputPath)
+{
+    QList<ImagePropertyGroup> groups;
+    const auto add = [](ImagePropertyGroup &group, const QString &name, const QString &value) {
+        if (!value.trimmed().isEmpty()) {
+            group.items.append({name, value.trimmed()});
+        }
+    };
+    const auto addGroup = [&groups](const ImagePropertyGroup &group) {
+        if (!group.items.isEmpty()) {
+            groups.append(group);
+        }
+    };
+    const auto number = [](double value, int decimals) {
+        return QString::number(value, 'f', decimals);
+    };
+
+    const QFileInfo fileInfo(inputPath);
+    ImagePropertyGroup file{QStringLiteral("File"), {}};
+    add(file, QStringLiteral("Name"), fileInfo.fileName());
+    add(file, QStringLiteral("Folder"), QDir::toNativeSeparators(fileInfo.absolutePath()));
+    add(file, QStringLiteral("Size"), QLocale().formattedDataSize(fileInfo.size()));
+    add(file, QStringLiteral("Modified"),
+        QLocale().toString(fileInfo.lastModified(), QLocale::ShortFormat));
+    const bool f200Dump = isF200ExrDump(inputPath);
+    const QString companionJpeg =
+        f200Dump ? superccd::f200exr::findCompanionJpeg(inputPath) : QString();
+    if (f200Dump) {
+        add(file, QStringLiteral("Type"), QStringLiteral("FinePix F200EXR RAW dump"));
+        add(file, QStringLiteral("Camera JPEG"),
+            companionJpeg.isEmpty() ? QStringLiteral("not found")
+                                    : QFileInfo(companionJpeg).fileName());
+    } else if (isF200ExrRaw(inputPath)) {
+        add(file, QStringLiteral("Type"), QStringLiteral("RAF (S200EXR format)"));
+    } else {
+        add(file, QStringLiteral("Type"), QStringLiteral("Fujifilm RAF"));
+    }
+    addGroup(file);
+
+    SuperCCDMetadata metadata;
+    QString metadataError;
+    const bool hasMetadata = readMetadata(inputPath, metadata, &metadataError);
+
+    ImagePropertyGroup camera{QStringLiteral("Camera"), {}};
+    ImagePropertyGroup exposure{QStringLiteral("Exposure"), {}};
+    ImagePropertyGroup lens{QStringLiteral("Lens"), {}};
+    ImagePropertyGroup rawData{QStringLiteral("Raw data"), {}};
+    if (hasMetadata) {
+        add(camera, QStringLiteral("Make"), metadata.make);
+        add(camera, QStringLiteral("Model"), metadata.model);
+        add(camera, QStringLiteral("Software"), metadata.software);
+
+        add(exposure, QStringLiteral("Date taken"), metadata.dateTime);
+        if (metadata.iso > 0) {
+            add(exposure, QStringLiteral("ISO"), QString::number(metadata.iso));
+        }
+        if (metadata.shutter > 0.0) {
+            add(exposure, QStringLiteral("Shutter speed"),
+                metadata.shutter >= 1.0
+                    ? QStringLiteral("%1 s").arg(number(metadata.shutter, 1))
+                    : QStringLiteral("1/%1 s").arg(std::lround(1.0 / metadata.shutter)));
+        }
+        if (metadata.aperture > 0.0) {
+            add(exposure, QStringLiteral("Aperture"),
+                QStringLiteral("f/%1").arg(number(metadata.aperture, 1)));
+        }
+        add(exposure, QStringLiteral("Shooting mode"), metadata.shootingMode);
+        add(exposure, QStringLiteral("Film simulation"), metadata.filmMode);
+        if (metadata.dynamicRangePercent > 0) {
+            add(exposure, QStringLiteral("Dynamic range"),
+                QStringLiteral("%1%%2%3")
+                    .arg(metadata.dynamicRangePercent)
+                    .arg(metadata.dynamicRangeAuto ? QStringLiteral(" (auto)") : QString())
+                    .arg(metadata.exrDynamicRangeMode ? QStringLiteral(", EXR DR") : QString()));
+        }
+
+        add(lens, QStringLiteral("Lens"), metadata.lensModel);
+        if (metadata.focalLength > 0.0) {
+            add(lens, QStringLiteral("Focal length"),
+                QStringLiteral("%1 mm").arg(number(metadata.focalLength, 1)));
+        }
+
+        if (metadata.hasFlip) {
+            const int flip = std::abs(metadata.flip);
+            add(rawData, QStringLiteral("Orientation"),
+                flip == 3 ? QStringLiteral("Rotated 180")
+                : flip == 5 ? QStringLiteral("Rotated 90 CCW")
+                : flip == 6 ? QStringLiteral("Rotated 90 CW")
+                            : QStringLiteral("Normal"));
+        }
+        if (metadata.whiteLevel > 0) {
+            add(rawData, QStringLiteral("White level"), QString::number(metadata.whiteLevel));
+        }
+        if (metadata.hasBlackLevels) {
+            QStringList levels;
+            for (double level : metadata.blackLevels) {
+                levels.append(number(level, 1));
+            }
+            add(rawData, QStringLiteral("Black levels"), levels.join(QStringLiteral(", ")));
+        }
+        if (metadata.hasAsShotNeutral) {
+            add(rawData, QStringLiteral("As shot neutral (R, G, B)"),
+                QStringLiteral("%1, %2, %3")
+                    .arg(number(metadata.asShotNeutral[0], 4))
+                    .arg(number(metadata.asShotNeutral[1], 4))
+                    .arg(number(metadata.asShotNeutral[2], 4)));
+        }
+        if (metadata.hasBaselineExposure) {
+            add(rawData, QStringLiteral("Baseline exposure"),
+                QStringLiteral("%1 EV").arg(number(metadata.baselineExposure, 2)));
+        }
+    } else {
+        add(camera, QStringLiteral("Metadata"),
+            metadataError.isEmpty() ? QStringLiteral("not available") : metadataError);
+    }
+
+    // What LibRaw knows beyond the list metadata. F200EXR dumps are not opened
+    // by LibRaw.
+    if (!isF200ExrRaw(inputPath)) {
+        LibRaw raw;
+        if (raw.open_file(inputPath.toUtf8().constData()) == LIBRAW_SUCCESS) {
+            const auto &sizes = raw.imgdata.sizes;
+            const auto &lensData = raw.imgdata.lens;
+            const auto &other = raw.imgdata.other;
+            add(camera, QStringLiteral("Body serial"),
+                QString::fromUtf8(raw.imgdata.shootinginfo.BodySerial));
+            add(camera, QStringLiteral("Artist"), QString::fromUtf8(other.artist));
+            add(camera, QStringLiteral("Description"), QString::fromUtf8(other.desc));
+            if (other.shot_order > 0) {
+                add(exposure, QStringLiteral("Shot number"), QString::number(other.shot_order));
+            }
+            add(lens, QStringLiteral("Lens make"), QString::fromUtf8(lensData.LensMake));
+            if (lensData.MinFocal > 0.0f && lensData.MaxFocal > 0.0f) {
+                add(lens, QStringLiteral("Focal range"),
+                    lensData.MinFocal == lensData.MaxFocal
+                        ? QStringLiteral("%1 mm").arg(number(lensData.MinFocal, 0))
+                        : QStringLiteral("%1-%2 mm")
+                              .arg(number(lensData.MinFocal, 0))
+                              .arg(number(lensData.MaxFocal, 0)));
+            }
+            if (lensData.MaxAp4MinFocal > 0.0f) {
+                add(lens, QStringLiteral("Maximum aperture"),
+                    QStringLiteral("f/%1").arg(number(lensData.MaxAp4MinFocal, 1)));
+            }
+            if (lensData.FocalLengthIn35mmFormat > 0) {
+                add(lens, QStringLiteral("Focal length (35 mm)"),
+                    QStringLiteral("%1 mm").arg(lensData.FocalLengthIn35mmFormat));
+            }
+            rawData.items.prepend({QStringLiteral("Raw size"),
+                                   QStringLiteral("%1 x %2")
+                                       .arg(sizes.raw_width)
+                                       .arg(sizes.raw_height)});
+            raw.recycle();
+        }
+    }
+    addGroup(camera);
+    addGroup(exposure);
+    addGroup(lens);
+    addGroup(rawData);
+
+    const QString tagSource = f200Dump ? companionJpeg : inputPath;
+#ifdef __APPLE__
+    // macOS reads the tags of the file without any extra tool.
+    if (!tagSource.isEmpty()) {
+        const qsizetype firstTagGroup = groups.size();
+        appendImageIOProperties(tagSource, groups);
+
+        // LibRaw has no lens name for some cameras (S5 Pro) where the system
+        // tags do, so the Lens group takes it from there.
+        QString lensName;
+        for (qsizetype i = firstTagGroup; i < groups.size() && lensName.isEmpty(); ++i) {
+            for (const auto &item : groups.at(i).items) {
+                if (item.first == QLatin1String("LensModel")) {
+                    lensName = item.second.trimmed();
+                    break;
+                }
+            }
+        }
+        if (!lensName.isEmpty()) {
+            auto lensGroup = std::find_if(groups.begin(), groups.begin() + firstTagGroup,
+                                          [](const ImagePropertyGroup &group) {
+                                              return group.title == QLatin1String("Lens");
+                                          });
+            if (lensGroup == groups.begin() + firstTagGroup) {
+                lensGroup = groups.insert(firstTagGroup,
+                                          ImagePropertyGroup{QStringLiteral("Lens"), {}});
+            }
+            const bool hasName = std::any_of(lensGroup->items.cbegin(), lensGroup->items.cend(),
+                                             [](const auto &item) {
+                                                 return item.first == QLatin1String("Lens");
+                                             });
+            if (!hasName) {
+                lensGroup->items.prepend({QStringLiteral("Lens"), lensName});
+            }
+        }
+    }
+#endif
+
+    // With exiftool installed, all of its tags as well, grouped as it groups
+    // them (EXIF, MakerNotes, ...). They include the maker notes.
+    const QString exifTool = findExifToolExecutable();
+    if (!exifTool.isEmpty() && !tagSource.isEmpty()) {
+        QProcess process;
+        process.start(exifTool, {QStringLiteral("-G"), QStringLiteral("-t"), tagSource});
+        if (process.waitForFinished(10000) && process.exitStatus() == QProcess::NormalExit) {
+            const QStringList lines =
+                QString::fromUtf8(process.readAllStandardOutput()).split(QLatin1Char('\n'));
+            for (const QString &line : lines) {
+                const QStringList fields = line.split(QLatin1Char('\t'));
+                if (fields.size() < 3) {
+                    continue;
+                }
+                const QString title = QStringLiteral("exiftool: %1").arg(fields.at(0));
+                if (groups.isEmpty() || groups.last().title != title) {
+                    groups.append(ImagePropertyGroup{title, {}, true});
+                }
+                groups.last().items.append({fields.at(1),
+                                            QStringList(fields.mid(2)).join(QLatin1Char('\t'))});
+            }
+        }
+    }
+    return groups;
+}
+
 bool SuperCCDProcessor::copyExifMetadata(const QString &inputPath,
                                          const QString &outputPath,
                                          QString *error)
@@ -2679,6 +3235,7 @@ bool SuperCCDProcessor::process(const QString &inputPath,
                                 QString &error)
 {
     logProcessing("process start: %s -> %s", inputPath.toUtf8().constData(), outputPath.toUtf8().constData());
+    useWorkingStateFor(inputPath);
     if (isF200ExrRaw(inputPath)) {
         if (outputPath.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive)) {
             return exportRaf(inputPath, outputPath, error);
@@ -2981,40 +3538,170 @@ bool sameBaseScene(const ConversionSettings &a, const ConversionSettings &b)
            a.exportPlaneImages == b.exportPlaneImages && a.f200UseBothSets == b.f200UseBothSets &&
            a.f200JointDemosaic == b.f200JointDemosaic && a.removeDefects == b.removeDefects;
 }
+
+// The key under which a scene is cached. The F200EXR develop has no method
+// choice: changing it must not develop again.
+ConversionSettings sceneCacheKey(const QString &inputPath, const ConversionSettings &settings)
+{
+    ConversionSettings key = settings;
+    if (SuperCCDProcessor::isF200ExrRaw(inputPath)) {
+        key.previewMethod = PreviewMethod::AmazeDebayer;
+    }
+    return key;
+}
+
+// True when two settings give the same finished scene: the same base scene
+// and the same steps after it.
+bool sameFinishedScene(const ConversionSettings &a, const ConversionSettings &b)
+{
+    return sameBaseScene(a, b) && a.lumaNoiseReduction == b.lumaNoiseReduction &&
+           a.chromaNoiseReduction == b.chromaNoiseReduction &&
+           a.correctPreviewOutliers == b.correctPreviewOutliers &&
+           a.previewRotation == b.previewRotation;
+}
+
+// Memory for kept finished scenes. A 6 MP scene takes about 100 MB with its
+// reduced copies, a 12 MP scene twice that.
+constexpr size_t kFinishedSceneBudgetBytes = 480u * 1024u * 1024u;
+
+size_t sceneBytes(const superccd::SceneImage &scene)
+{
+    // The reduced copies add about a third to the full-size pixels.
+    return scene.rgb.size() * sizeof(float) * 4 / 3;
+}
 } // namespace
 
-bool SuperCCDProcessor::renderScene(const QString &inputPath,
-                                    const ConversionSettings &settings,
-                                    superccd::SceneImagePtr &sceneOut,
-                                    QString &error)
+int SuperCCDProcessor::findFinishedScene(const QString &inputPath,
+                                         const ConversionSettings &settings) const
+{
+    const QFileInfo info(inputPath);
+    const ConversionSettings key = sceneCacheKey(inputPath, settings);
+    for (size_t i = 0; i < m_finishedScenes.size(); ++i) {
+        const BaseSceneCache &entry = m_finishedScenes[i];
+        if (entry.path == inputPath && entry.modified == info.lastModified() &&
+            entry.size == info.size() && entry.defectMapRevision == m_defectMapRevision &&
+            sameFinishedScene(entry.settings, key)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+bool SuperCCDProcessor::hasFinishedScene(const QString &inputPath,
+                                         const ConversionSettings &settings) const
+{
+    return findFinishedScene(inputPath, settings) >= 0;
+}
+
+void SuperCCDProcessor::swapParkedState()
+{
+    std::swap(m_cfaPreviewCache, m_parked.cfa);
+    std::swap(m_f200Capture, m_parked.f200);
+    std::swap(m_baseScene, m_parked.base);
+    std::swap(m_workingPath, m_parkedPath);
+}
+
+void SuperCCDProcessor::useWorkingStateFor(const QString &inputPath)
+{
+    if (inputPath == m_workingPath) {
+        return;
+    }
+    if (inputPath == m_parkedPath) {
+        swapParkedState();
+        return;
+    }
+    // Another file: each cache notices that by itself and is built again.
+    m_workingPath = inputPath;
+}
+
+bool SuperCCDProcessor::prefetchScene(const QString &inputPath,
+                                      const ConversionSettings &settings,
+                                      const std::atomic<bool> &cancel,
+                                      QString &error)
+{
+    if (hasFinishedScene(inputPath, settings)) {
+        return true;
+    }
+    if (inputPath == m_workingPath) {
+        // The image in use: there is nothing to keep apart.
+        superccd::SceneImagePtr scene;
+        return renderScene(inputPath, settings, scene, error);
+    }
+    // The image in use is parked while this one is developed, and comes back
+    // afterwards. What was parked before is given up, unless it is this image.
+    if (inputPath != m_parkedPath) {
+        m_parked = WorkingState();
+        m_parkedPath.clear();
+    }
+    swapParkedState();
+    m_workingPath = inputPath;
+    bool finished = ensureBaseScene(inputPath, settings, nullptr, error);
+    if (finished && !cancel.load()) {
+        superccd::SceneImagePtr scene;
+        finished = renderScene(inputPath, settings, scene, error);
+    } else {
+        finished = false;
+    }
+    swapParkedState();
+    return finished;
+}
+
+bool SuperCCDProcessor::ensureBaseScene(const QString &inputPath,
+                                        const ConversionSettings &settings,
+                                        bool *reused,
+                                        QString &error)
 {
     const QFileInfo info(inputPath);
     BaseSceneCache &cache = m_baseScene;
-    // The F200EXR develop has no method choice: changing it must not develop again.
-    ConversionSettings key = settings;
-    if (isF200ExrRaw(inputPath)) {
-        key.previewMethod = PreviewMethod::AmazeDebayer;
-    }
+    const ConversionSettings key = sceneCacheKey(inputPath, settings);
     const bool cached = cache.scene && cache.path == inputPath &&
                         cache.modified == info.lastModified() && cache.size == info.size() &&
                         cache.defectMapRevision == m_defectMapRevision &&
                         sameBaseScene(cache.settings, key);
-    if (!cached) {
-        cache = BaseSceneCache();
-        std::shared_ptr<superccd::SceneImage> base;
-        const bool built = isF200ExrRaw(inputPath)
-            ? renderF200BaseScene(inputPath, settings, base, error)
-            : renderBaseScene(inputPath, settings, base, error);
-        if (!built) {
-            return false;
-        }
-        cache.path = inputPath;
-        cache.modified = info.lastModified();
-        cache.size = info.size();
-        cache.settings = key;
-        cache.defectMapRevision = m_defectMapRevision;
-        cache.scene = std::move(base);
+    if (reused) {
+        *reused = cached;
     }
+    if (cached) {
+        return true;
+    }
+    cache = BaseSceneCache();
+    std::shared_ptr<superccd::SceneImage> base;
+    const bool built = isF200ExrRaw(inputPath)
+        ? renderF200BaseScene(inputPath, settings, base, error)
+        : renderBaseScene(inputPath, settings, base, error);
+    if (!built) {
+        return false;
+    }
+    cache.path = inputPath;
+    cache.modified = info.lastModified();
+    cache.size = info.size();
+    cache.settings = key;
+    cache.defectMapRevision = m_defectMapRevision;
+    cache.scene = std::move(base);
+    return true;
+}
+
+bool SuperCCDProcessor::renderScene(const QString &inputPath,
+                                    const ConversionSettings &settings,
+                                    superccd::SceneImagePtr &sceneOut,
+                                    QString &error,
+                                    bool remember)
+{
+    useWorkingStateFor(inputPath);
+    const int kept = findFinishedScene(inputPath, settings);
+    if (kept >= 0) {
+        // Back at the front, as the scene used last.
+        std::rotate(m_finishedScenes.begin(), m_finishedScenes.begin() + kept,
+                    m_finishedScenes.begin() + kept + 1);
+        sceneOut = m_finishedScenes.front().scene;
+        return true;
+    }
+
+    bool cached = false;
+    if (!ensureBaseScene(inputPath, settings, &cached, error)) {
+        return false;
+    }
+    const BaseSceneCache &cache = m_baseScene;
 
     QElapsedTimer clock;
     clock.start();
@@ -3039,6 +3726,23 @@ bool SuperCCDProcessor::renderScene(const QString &inputPath,
                       noise.milliseconds, cached ? " (develop reused)" : "");
     }
     sceneOut = std::move(scene);
+
+    if (remember) {
+        BaseSceneCache entry = cache;
+        entry.settings = sceneCacheKey(inputPath, settings);
+        entry.scene = sceneOut;
+        m_finishedScenes.insert(m_finishedScenes.begin(), std::move(entry));
+        // The oldest scenes go when the store is over its budget. The newest stays.
+        size_t bytes = 0;
+        size_t keep = 0;
+        for (; keep < m_finishedScenes.size(); ++keep) {
+            bytes += sceneBytes(*m_finishedScenes[keep].scene);
+            if (keep > 0 && bytes > kFinishedSceneBudgetBytes) {
+                break;
+            }
+        }
+        m_finishedScenes.resize(keep);
+    }
     return true;
 }
 
@@ -3110,6 +3814,8 @@ bool SuperCCDProcessor::renderBaseScene(const QString &inputPath,
         merged = std::vector<float>();
         scene->width = rectWidth;
         scene->height = rectHeight;
+        // Twice the pixels of the native image: detail is 1.41 times as wide.
+        scene->detailScale = static_cast<float>(std::sqrt(2.0));
 
         suppressFalseColor(scene->rgb, rectWidth, rectHeight);
 
@@ -3301,7 +4007,10 @@ bool SuperCCDProcessor::markSensorDefect(const QString &inputPath,
         message = QStringLiteral("Dead pixels can only be marked on FinePix F200EXR files.");
         return false;
     }
-    if (!m_baseScene.scene || m_baseScene.path != inputPath || !ensureF200Capture(inputPath, message)) {
+    // A preview taken from the kept scenes may have left the base scene of
+    // another file here.
+    if (!ensureBaseScene(inputPath, settings, nullptr, message)
+        || !ensureF200Capture(inputPath, message)) {
         if (message.isEmpty()) {
             message = QStringLiteral("Render the preview first.");
         }
@@ -3449,6 +4158,7 @@ SuperCCDProcessor::ControlRelevance SuperCCDProcessor::controlRelevance(const QS
     relevance.planeExport = false;
     relevance.sensorDefects = true;
     relevance.highlightReconstruction = false;
+    useWorkingStateFor(inputPath);
     QString error;
     // Only EXR DR merges two exposures; one set, the 12 MP merge and EXR SN have
     // no transition.

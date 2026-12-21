@@ -25,7 +25,9 @@ QImage renderFull16(const superccd::SceneImage &scene,
                     const superccd::EditParams &params);
 
 // Sharpens an already rendered 16-bit image, for exports resized after rendering.
-void sharpen16(QImage &image, double amount);
+// gaussianSigma above 0 selects the Gaussian mask of that width in pixels of
+// the given image.
+void sharpen16(QImage &image, double amount, double gaussianSigma = 0.0);
 
 }
 

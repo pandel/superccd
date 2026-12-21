@@ -1,5 +1,8 @@
 # Application Manual
 
+This manual is built into the application: `Help > Manual` opens it in a window
+of its own, with the list of sections on the left.
+
 ## Purpose
 
 This application converts Fujifilm FinePix S3 Pro and S5 Pro `RAF` files into `DNG` files based on a merged `S/R` Super CCD workflow. It also opens FinePix F200EXR `RAW` files written by a patched firmware (experimental, see [F200EXR Files](#f200exr-files)).
@@ -12,16 +15,24 @@ The `_s_pixels.dng` and `_r_pixels.dng` files are diagnostic companions and are 
 
 ## Main Workflow
 
-1. Start the application.
-2. Click `Add RAF Files...`.
-3. Select one or more `.RAF` files.
-4. Select an output folder.
-5. Select a RAF file from the list.
-6. Click `Update Preview`.
-7. Adjust preview and merge settings while viewing the separate preview window.
-8. Click `Export Preview` to save the current preview as a JPEG or 16-bit TIFF if needed.
-9. Click `Convert` to export the currently previewed file.
-10. Click `Convert All` to export every RAF in the list.
+1. Start the application. At the first start, choose where to create the
+   [preview library](#preview-library).
+2. Select a folder on the left; its RAF files are listed below the folders.
+3. Select an image in the list, or switch the middle area to `Grid` and double-click
+   a tile. The preview is rendered in the background.
+   To find images across folders, use the search above the image list, see
+   [Catalog and search](#catalog-and-search).
+4. Adjust the develop and merge settings on the right. They are saved for the image
+   as you go, see [Develop settings of an image](#develop-settings-of-an-image).
+5. Select an output folder, or set `Same folder as the image` to write next to each
+   image. Both are remembered.
+6. Click `Export Preview` to save the current preview as a JPEG or 16-bit TIFF if needed.
+7. Click `Convert` to export the currently previewed file.
+8. Click `Convert All` to export every RAF in the list.
+
+In the `Separate Windows` layout (see [Window Layout](#window-layout)) there are no
+folders: add files with `Add RAF Files...` or by drag and drop, and the preview is
+in a window of its own.
 
 ## File List
 
@@ -38,13 +49,31 @@ Each entry shows:
   `EXR DR  DR400 (auto)  ISO 100`), and in other modes when it is above DR100.
   `(auto)` means the camera chose the setting.
 
+A small gear at the top right of the thumbnail marks an image with develop settings
+of its own. For such an image the thumbnail shows its developed state once it has
+been opened, see [Preview library](#preview-library).
+
 Available actions:
 
-- `Add RAF Files...`
+- `Add RAF Files...` (in the `Separate Windows` layout)
 - `Remove Selected`
 - `Remove All`
+- right-click an image for `Properties...` and `Remove Develop Settings`
+
+Removing an image from the list does not delete its file.
 
 `Convert` operates on the file that is currently being previewed, not merely the last selected row.
+
+## Output Folder
+
+`Convert`, `Convert All`, `Export RAF` and `Export All RAF` write into the output
+folder, chosen with `Select`. The folder is kept from one start to the next.
+
+With `Same folder as the image` set, they write next to the image each file is made
+from instead, and the output folder is not used. This also holds for a search result
+with images from several folders. The setting is remembered.
+
+`Export Preview` asks for its folder itself.
 
 ## Output Files
 
@@ -69,12 +98,275 @@ camera capture metadata (EXIF version, color space, capture date/time,
 ISO, shutter, aperture, focal length) so raw editors and other tools can
 read the original capture information from the file.
 
+## Window Layout
+
+The `View` menu switches between two layouts. The choice, the window sizes, and
+the divider positions are remembered.
+
+- **Single Window** (default) - one window with three columns: on the left the
+  folders above the image list, in the middle the preview, on the right the
+  exposure tools above the settings. Drag the dividers to resize the columns.
+  The buttons `Folders` and `Settings` at the ends of the bar above the preview
+  (also `View > Folders and Image List` and `View > Exposure Tools and Settings`)
+  put the left and the right column away and bring them back, for more room for
+  the image.
+- **Separate Windows** - the earlier layout: the main window holds the image list
+  and the settings, and the preview and the exposure tools are windows of their
+  own.
+
+### Folders
+
+In the single-window layout the folders are at the top of the left column, in two
+parts:
+
+- The list of places: the standard folders (`Home`, `Desktop`, `Documents`,
+  `Downloads`, `Pictures`), the volumes (disks, memory cards, and connected network
+  volumes; the list follows volumes that are connected or removed), your favorites,
+  and the five folders used last.
+- Below it, the tree of the subfolders of the selected place.
+
+A folder chosen under `Recent` is shown where it lies: the tree starts at the place
+or volume that contains it, with the folders leading to it opened.
+
+Selecting a place or a folder in the tree replaces the image list with the RAF and
+F200EXR RAW files of that folder. A folder without such files empties the list, the
+grid and the preview. The last folder that held images is opened again at the next
+start.
+
+With a library open, the entry `Catalog` follows the volumes. It stands for the
+catalog instead of a folder: selecting it shows every image of the catalog in the
+image grid, oldest first, whether its file is within reach or not. Images whose
+file is not there, or lies on a volume that is not connected, have a red frame and
+show the preview the library holds; the others open with a double-click as usual.
+The status line tells how many images and folders the catalog holds and how many
+images are out of reach.
+
+The catalog can be of any size: a tile gets its picture when it comes near the
+visible part of the grid and gives it up again when it is scrolled far away, so a
+tile may show `No thumb` for a moment after a long jump. The image list on the
+left stays empty in this view. Selecting a folder or searching leaves it; a click
+on `Catalog` or `View > Refresh Image List` shows it again.
+
+Right-click a folder in the tree or in the list and choose `Open in Finder` (on
+Windows `Open in Explorer`) to open it in the file browser of the system.
+
+Right-click a folder in the tree or in the list and choose `Add to Favorites` to
+keep it in the list; `Remove from Favorites` takes it out again. `Open Folder...`
+opens the folder dialog of the system for any other folder, including network
+folders that are not connected yet.
+
+While a folder is being listed, a bar at the bottom of the window shows how far it
+is, with a text such as `12 of 52 images are being added to the catalog` for images
+the library does not know yet. The window stays usable meanwhile.
+
+The image list follows its folder: a file copied into the folder appears in the
+list once the copy is complete, and a file deleted from the folder disappears from
+it. A file removed from the list by hand stays out. `View > Refresh Image List`
+reads the folder again in full, which also helps on network folders that do not
+report changes.
+
+Drag and drop still adds single files to the list; the `Add RAF Files...` button is
+only shown in the `Separate Windows` layout.
+
+### Preview and image grid
+
+The buttons `Preview` and `Grid` above the middle area (also `View > Preview` and
+`View > Image Grid`, Ctrl+1 and Ctrl+2) switch it between the preview of the
+selected image and a grid of tiles with all images of the list.
+
+- `Tile size` sets the size of the tiles in four steps, from `Small` to
+  `Extra large`: smaller tiles show more images at once.
+- A click selects an image, as in the list; both always show the same selection.
+- A double-click, or the Return key, opens the preview of the image.
+- The gear on a tile marks an image with develop settings of its own, and the
+  right-click menu is the one of the list.
+
+`Other files`, next to the tile size, also shows the files of the folder that are
+not raw files, such as JPEGs, marked with a small lock. Pictures show as thumbnails,
+other files with their icon; XMP and sidecar files are left out. These files can be
+looked at (a double-click opens a picture in the preview area, marked
+`Not a raw file: view only`), but they are not in the list on the left, are not
+developed, converted or exported, and never enter the catalog. With the switch on,
+a folder without raw files is listed too.
+
+While the grid is shown, selecting an image does not develop it; its preview is
+rendered when the preview is opened.
+
+While the preview is shown, the neighbor of the selected image in the list is
+developed in the background, in the direction you last moved in, a moment after the
+selected image is on screen. Moving on then shows that image at once instead of
+after a second or two. This needs `Update preview automatically` to be on, and
+memory for a second image.
+
+The picture in the preview area is rendered in the background as well. After a
+change of a develop control, or when an image has just been developed, the picture
+shown before stays for a moment until the new one is ready; scrolling and zooming
+are shown right away.
+
+### Preview library
+
+The library keeps a reduced preview (1024 pixels on the longer side) of every image
+the program has shown, together with the data the image list displays.
+
+- A folder that was listed before is listed again from the library, without opening
+  its raw files, which is several times faster.
+- An image shown for the first time gets the preview the camera stored in the raw
+  file. An image with develop settings of its own gets a snapshot of its developed
+  state when another image is selected or the program is closed; the image list and
+  the image grid then show that state.
+- When an image is opened, its library preview is shown at once, marked
+  `Library preview`, until the image is developed.
+
+A library is a folder named `SuperCCD Library` in a place you choose. At the first
+start the program asks where to create it. The `Library` menu creates further
+libraries (`New Library...`), opens another one (`Open Library...`,
+`Recent Libraries`), and empties the open one (`Clear Library...`). The library
+used last is opened again at the next start. Without a library the program works as
+before and reads the previews from the raw files each time.
+
+The camera preview of an image is found by the file name, size, and modification
+time of the image, so it stays valid when a folder is moved, and copies of a file
+share it. The snapshot of a developed image belongs to one file in one place, since
+every copy can have develop settings of its own; it also counts only as long as the
+sidecar file is unchanged. A library holds up to 2 GB; beyond that the previews not
+used for the longest time are deleted. Previews can always be made again from the
+raw files.
+
+Images that are no longer in a folder: when a folder is listed, the image grid also
+shows the images the catalog knows in that folder and that are no longer there,
+from their library previews, with a red frame. They are not in the list on the left
+and take no part in conversions. Selecting one shows its preview, marked
+`Original file missing`. Right-click it and choose `Remove from Catalog` to drop it.
+
+`Library > Check and Clean Up Library...` goes through every entry of the open
+library and removes the previews whose image is gone, those whose image or develop
+settings have changed since, and incomplete ones. It also removes the catalog
+records, with their keywords and ratings, of images that are gone, and asks before
+it starts. Images on a volume that is not connected, such as a network share or a
+memory card, are left alone. A summary shows what was removed.
+
+### Catalog and search
+
+Every library has a catalog: one record for each image the program has listed, with
+the date, camera, lens and exposure of the shot, and with what you note about the
+image: a rating of up to five stars, a color label, and keywords. Unlike the
+previews, the catalog is not limited in size, and `Clear Library...` leaves it
+alone.
+
+When an image is recorded for the first time and an XMP file lies beside it
+(`DSCF1234.xmp`, as Lightroom writes it), its keywords, rating and color label are
+taken over. This happens once. XMP files are never changed, and later changes to an
+XMP file are not picked up: from then on the catalog is where this data lives.
+Develop settings of other programs in an XMP file are not used.
+
+While the image grid is shown, the right column, titled `Catalog`, takes the place
+of the develop settings. It has the search on top and the selected images below.
+
+`Selected images` shows the catalog record of the selected image: set the rating and
+the color label, type a keyword and press Return to add it (several at once,
+separated by commas; keywords in use are offered while typing), or select keywords
+and click `Remove Selected`. Rating and label also show on the tile, as stars at the
+lower left and a colored square at the lower right.
+
+Several images can be selected in the grid and in the list, with Shift or Cmd/Ctrl
+and a click. `Selected images` then applies to all of them: a rating or label is set
+for every selected image, a keyword is added to or removed from every one, and the
+other keywords of each image stay as they are. A keyword that only some of the
+images have is listed with a note such as `(2 of 3)`; a rating or label that
+differs reads `Mixed`.
+
+`Search`, on top, searches the catalog with selectors: a text, a minimum rating, a
+color label, an ISO value, and a keyword. Each selection narrows the result, which
+is shown in the grid; `Reset` returns to the folder. The selectors offer the ISO
+values and keywords the catalog holds.
+
+`Search the catalog` above the image list does the same by typing, and finds images
+in all folders the catalog knows. Type words and press Return; the matches are listed in the grid, oldest
+first, up to 400 at a time. Every word has to match, without regard to case, the
+file name, the folder, a keyword, the camera, the lens, the film simulation, or the
+date (`2011-07` finds July 2011). Three words are special: `rating:3` asks for at
+least three stars, `label:red` for a color label (red, yellow, green, blue,
+purple), and `iso:400` for that ISO; `keyword:"Eva Pankok"` asks for exactly that
+keyword. Matches whose file is not within reach, for
+example on a volume that is not connected, are shown with a red frame. Clear the
+field, or select a folder, to return to a folder.
+
+A folder becomes known to the catalog when it is listed.
+`Library > Add Folder to Catalog...` records a folder with all its subfolders in
+one go, so that the search covers a whole archive. It reads a thumbnail and the
+shooting data of every new image, which takes a while on a network volume, and can
+be cancelled.
+
+### Develop settings of an image
+
+The settings of an image are kept in a sidecar file next to it, named after the
+image: `DSCF5577.RAF` has `DSCF5577.superccd`. The file is written when a setting of
+that image is changed, not when the image is only looked at, and it is read again
+whenever the image is selected. An image without a sidecar starts from the `Default`
+preset. Copy or move the sidecar together with the image to keep its settings.
+
+In the image list, a small gear at the top right of the thumbnail marks the images
+that have a sidecar. Right-click an image and choose `Remove Develop Settings` to
+delete its sidecar and return the image to the `Default` preset.
+
+Earlier versions kept the settings of all images of a folder in a hidden file,
+`.superccd_settings.json`. It is no longer read and is deleted when an image of that
+folder is selected.
+
+### Compare
+
+`Compare` above the preview (also `View > Compare`) shows the edited image next to
+the original. The original is the same developed image with all develop controls
+(tone, color, highlight reconstruction, sharpening) at their defaults. The S/R
+merge, noise reduction, and dead pixel removal are part of both sides.
+
+- **Off** - only the edited image.
+- **Side by side** - original on the left, edited image on the right. Zoom and
+  scrolling are linked.
+- **Split line** - one image, original left of the line and edited right of it.
+  Drag the line with the mouse.
+- **Camera JPEG, side by side** and **Camera JPEG, split line** - the same two
+  views with the JPEG of the camera in place of the original.
+
+The camera JPEG is the file with the name of the raw file next to it, such as
+`DSCF1234.JPG` for `DSCF1234.RAF`. It is scaled to the size of the preview, whatever
+its own pixel size. Without such a file, the small preview JPEG stored inside the
+raw file is shown (1440 x 960 pixels for the S5 Pro), which is soft when zoomed in.
+
+The white balance picker and `Mark dead pixel` work on the edited image.
+
+The preview image is centered in its area when it is smaller than the area.
+
+Switching the preview method changes the pixel size of the preview (12 MP or
+6 MP). The zoom percentage is converted at that moment, so the image keeps its
+size and position on screen and the two methods can be compared directly.
+
+### Image properties
+
+Right-click an image in the list or in the preview and choose `Properties...` to
+open a window with the properties of that file: file data, camera, exposure, lens,
+and raw data. While the window is open it follows the selection in the list.
+
+On macOS the lens of an image is taken from the tags of the system when the raw
+decoder has none, as for S5 Pro files. The camera records the focal range and
+maximum aperture of the lens there, not its product name.
+
+On macOS the window also lists the tags the system reads from the file, in the
+groups `Tags: Exif`, `Tags: TIFF`, and so on. Coded values are shown with their
+meaning and the stored number, such as `Aperture priority (3)`. When `exiftool` is installed, on any
+platform, every tag it reports follows in the groups `exiftool: EXIF`,
+`exiftool: MakerNotes`, and so on; these include the maker notes. For an F200EXR
+RAW dump the tags come from the camera JPEG of the same shot.
+
+The mouse wheel scrolls the settings column and does not change a slider, spin
+box, or selection box that happens to be under the pointer.
+
 ## Preview Controls
 
-The image preview opens in a separate window from the RAF list and settings.
-Resize or move it independently as needed. Its size and position are restored
-the next time the application starts. Click `Show Preview` to reopen it after
-closing it or to bring it to the front.
+In the `Separate Windows` layout the image preview opens in a separate window from
+the RAF list and settings. Resize or move it independently as needed. Its size and
+position are restored the next time the application starts. Click `Show Preview`
+to reopen it after closing it or to bring it to the front.
 
 ### Update Preview
 
@@ -99,6 +391,15 @@ Important behavior:
 
 - the first preview or conversion for a RAF file is slower
 - later previews of the same file are faster because the app reuses cached decoded data
+- the histogram and waveform are also computed in the background
+- the preview is rendered in the background: the window stays usable meanwhile, and
+  a change made while a preview is being rendered starts the next one as soon as the
+  running one is out of the way, so only the latest state is finished
+- a new preview appears in two steps: first without noise reduction, about halfway
+  through, then with it; the status line shows `Reducing noise` in between
+- the finished previews of the images shown last are kept in memory (about 480 MB,
+  four to five 6 MP images), so going back to one of them is immediate as long as
+  its settings are unchanged
 - CPU-heavy alignment, interpolation, merge, demosaic, and preview cleanup stages use the available CPU cores
 - the independent `S` and `R` shots are decoded concurrently, although an individual LibRaw decode can still contain a short single-core phase
 
@@ -179,9 +480,27 @@ so a sunset that clipped red and green keeps the shape and colour that blue reco
 
 ### Detail
 
-`Sharpening` is one light luminance pass on the finished image, at output size and
-as the very last step, so colors are not touched and it shows at every zoom level.
+`Sharpening` is one light luminance pass on the finished image, as the very last
+step, so colors are not touched. It works on the pixels of the image, one pixel
+wide, and the preview shows it as a full-size export has it: at 100% exactly, above
+100% as the enlarged sharpened image, and below 100% as much weaker, since reducing
+an image averages most of the fine detail away. Judge sharpening at 100%.
 6 MP exports are resized first and sharpened afterwards.
+
+`Mask` selects what each pixel is compared with:
+
+- **Classic (1 pixel)** - its four neighbors, a fixed radius of about one pixel.
+  This lifts the very finest structure.
+- **Gaussian** - a soft blur of the width set with `Radius`, from 0.5 to 3.0 pixels.
+  A larger radius lifts detail that is wider than a pixel, which is where Super CCD
+  images carry most of theirs, and more of it remains visible when the image is
+  viewed reduced. With strong sharpening a large radius leaves light and dark halos
+  along edges.
+
+The radius is given in pixels of the native 6 MP image. For the 12 MP
+`Reconstruction` it is converted, so the same value sharpens the same detail in both
+preview methods. Mask and radius are saved with the image and in presets; switch
+the mask to compare the two.
 
 It eases off in the two places where it would mostly raise noise: the deep shadows,
 and highlights that come from the noisier `R` photosites. Midtone texture is sharpened
@@ -254,7 +573,10 @@ preview exports; it does not change the `6MP Raw CFA DNG` conversion.
 
 Controls the displayed preview scale.
 
-- wheel zoom is supported
+- the `Zoom` slider above the preview and the one in the settings are the same control
+- `Fit` above the preview shows the whole image, `100%` its actual size
+- the mouse wheel zooms in proportion to how far it is turned, about 6% of the
+  current zoom per notch; a trackpad or a smooth wheel zooms as gently
 - double-click switches between fitting the window and 100%, keeping the clicked point under the pointer
 - drag with left mouse button to pan
 - zoom keeps the viewport center stable
@@ -287,9 +609,11 @@ in the README for the details and limitations.
 
 The application ships a dedicated **Exposure Tools** window that hosts in-app
 **Histogram** and **Waveform** overlays for the live preview. Enable the
-window with the **Show Exposure Tools** checkbox in the main window. It
-opens as an independent top-level window, can be moved and resized freely,
-and is restored at its last size and position on the next launch.
+tools with the **Exposure tools** checkbox in the main window or with
+`View > Exposure Tools`. In the `Single Window` layout they sit above the
+settings. In the `Separate Windows` layout they open as an independent
+top-level window, which can be moved and resized freely and is restored at
+its last size and position on the next launch.
 
 The Exposure Tools window has two tabs:
 
@@ -355,9 +679,12 @@ pass when the cached source image and visible rect have not actually
 changed, so adjusting a slider on the main window does not force a
 full histogram + waveform recompute on every tick.
 
-The tools are off by default. Enable them with the **Show Exposure Tools**
-checkbox in the main window; their open/closed state is persisted across
-launches.
+The image the tools are fed from is rendered on a worker thread, so a slider stays
+responsive while they catch up.
+
+The tools are off by default. Enable them with the **Exposure tools** checkbox in
+the main window or with `View > Exposure Tools`; their open/closed state is
+persisted across launches.
 
 ## Merge Controls
 
@@ -464,6 +791,19 @@ These files are useful for:
 
 The main output file `*_sr_merged.dng` is always exported regardless of this setting.
 
+### Open in RawTherapee
+
+With this checkbox set, `Convert` hands the DNG it has written to RawTherapee, which
+opens it in its editor. After `Convert All`, RawTherapee opens the output folder in
+its file browser instead. The setting is remembered.
+
+The checkbox is available when RawTherapee is installed: on macOS in `Applications`,
+on Windows under `Program Files\RawTherapee` or on the `PATH`, on Linux on the
+`PATH`. If it is installed somewhere else, point the application to it with
+`Tools > Locate RawTherapee...`.
+
+Every `Convert` starts RawTherapee anew, also when it is already running.
+
 ## Defaults
 
 ### Reset Defaults
@@ -499,7 +839,23 @@ Important:
 
 ### Included RawTherapee Profile
 
-The repository includes a RawTherapee processing profile here:
+The application carries a RawTherapee processing profile, `s3pro_dng.pp3`.
+`Tools > Install RawTherapee Profile...` copies it into the profile folder of
+RawTherapee, which lists it as `s3pro_dng` under its processing profiles after its
+next start. A different profile of that name is only replaced after a question. The
+menu item is available when RawTherapee is installed. On macOS, RawTherapee has to
+have been started once before, so that its settings folder exists; macOS may ask
+whether this application may access the data of RawTherapee.
+
+The profile folder is the one named in the preferences of RawTherapee, by default:
+
+- macOS: `~/Library/Containers/com.rawtherapee.rawtherapee5/Data/Library/Application Support/RawTherapee/config/profiles`
+  for the RawTherapee of rawtherapee.com, which runs in the macOS sandbox; without
+  the sandbox `~/Library/Application Support/RawTherapee/config/profiles`
+- Windows: `%LOCALAPPDATA%\RawTherapee\profiles`
+- Linux: `~/.config/RawTherapee/profiles`
+
+In the repository the file is here:
 
 - `RawTherapee profile\s3pro_dng.pp3`
 
@@ -517,15 +873,15 @@ Its default crop and rotation are already built into the profile.
 
 ### Applying The Profile Manually
 
-1. Open `*_sr_merged.dng` in RawTherapee.
-2. Load `s3pro_dng.pp3`.
+1. Open the converted DNG in RawTherapee, by hand or with `Open in RawTherapee`.
+2. Choose `s3pro_dng` from the processing profiles, or load `s3pro_dng.pp3`.
 3. Review exposure, crop, rotation, and color before exporting.
 
 ### Setting A Dynamic Default Profile In RawTherapee
 
 If you want RawTherapee to assign this profile automatically when these files are opened:
 
-1. Make sure `s3pro_dng.pp3` is available from RawTherapee as a processing profile.
+1. Install the profile with `Tools > Install RawTherapee Profile...`.
 2. In RawTherapee, open `Preferences`.
 3. Set the default processing profile for raw images to `(Dynamic)`.
 4. Open `Dynamic Profile Rules`.
@@ -569,11 +925,13 @@ The application could not extract the embedded RAF preview with the available ex
 Make sure:
 
 - a RAF file has been previewed first
-- an output folder is selected
+- an output folder is selected, or `Same folder as the image` is set
+- with `Same folder as the image`, the folder of the image can be written to
 
 ### The first preview or conversion is much slower than the next ones
 
-That is normal.
+That is normal. An image that was developed in advance, as the neighbor of the one
+shown before, is the exception: it appears at once.
 
 The application caches decoded `S`, `R`, and projected merge data after the first pass for a given RAF file. The first preview or conversion pays that cost. Later operations on the same file are faster.
 
@@ -610,7 +968,9 @@ Only from the Fujifilm FinePix S3 Pro and S5 Pro, and, experimentally, the RAW f
 
 ### Where are my saved settings stored?
 
-Settings are stored in your user profile via Qt's QSettings. On Windows, this is typically in the Registry under `HKEY_CURRENT_USER\SuperCCD\superccd2dng`.
+Program settings, such as the window layout and the folders used last, are stored in your user profile via Qt's QSettings. On Windows, this is typically in the Registry under `HKEY_CURRENT_USER\SuperCCD\superccd2dng`; on macOS in `~/Library/Preferences/com.superccd.superccd2dng.plist`.
+
+The develop settings of an image are stored in a sidecar file next to the image, see [Develop settings of an image](#develop-settings-of-an-image).
 
 ### What is the Export S/R Planes option?
 

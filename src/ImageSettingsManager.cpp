@@ -2,138 +2,68 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QSaveFile>
 
-const QString ImageSettingsManager::kSettingsFileName = QStringLiteral(".superccd_settings.json");
-
-ImageSettingsManager::ImageSettingsManager()
-{
+namespace {
+const char kSidecarSuffix[] = ".superccd";
+const char kLegacySettingsFileName[] = ".superccd_settings.json";
 }
 
-void ImageSettingsManager::setOutputFolder(const QString &folder)
+QString ImageSettingsManager::sidecarPath(const QString &imagePath)
 {
-    m_outputFolder = folder;
-}
-
-QString ImageSettingsManager::outputFolder() const
-{
-    return m_outputFolder;
-}
-
-QString ImageSettingsManager::settingsFilePath() const
-{
-    if (m_outputFolder.isEmpty()) {
+    if (imagePath.isEmpty()) {
         return QString();
     }
-    return QDir(m_outputFolder).filePath(kSettingsFileName);
+    const QFileInfo info(imagePath);
+    return info.dir().filePath(info.completeBaseName() + QLatin1String(kSidecarSuffix));
 }
 
-QJsonObject ImageSettingsManager::loadSettingsFile() const
+bool ImageSettingsManager::hasImageSettings(const QString &imagePath) const
 {
-    const QString path = settingsFilePath();
-    if (path.isEmpty()) {
+    const QString path = sidecarPath(imagePath);
+    return !path.isEmpty() && QFile::exists(path);
+}
+
+QJsonObject ImageSettingsManager::loadImageSettings(const QString &imagePath) const
+{
+    QFile file(sidecarPath(imagePath));
+    if (!file.open(QIODevice::ReadOnly)) {
         return QJsonObject();
     }
-
-    QFile file(path);
-    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
-        return QJsonObject();
-    }
-
-    const QByteArray data = file.readAll();
-    file.close();
-
     QJsonParseError parseError{};
-    const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         return QJsonObject();
     }
-
-    return doc.object();
+    return document.object();
 }
 
-bool ImageSettingsManager::saveSettingsFile(const QJsonObject &root) const
+bool ImageSettingsManager::saveImageSettings(const QString &imagePath,
+                                             const QJsonObject &settings) const
 {
-    const QString path = settingsFilePath();
+    const QString path = sidecarPath(imagePath);
     if (path.isEmpty()) {
         return false;
     }
-
-    QDir dir(m_outputFolder);
-    if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
-        return false;
-    }
-
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         return false;
     }
-
-    const QJsonDocument doc(root);
-    file.write(doc.toJson(QJsonDocument::Indented));
+    file.write(QJsonDocument(settings).toJson(QJsonDocument::Indented));
     return file.commit();
 }
 
-QJsonObject ImageSettingsManager::loadImageSettings(const QString &imageFilename) const
+bool ImageSettingsManager::removeImageSettings(const QString &imagePath) const
 {
-    if (imageFilename.isEmpty()) {
-        return QJsonObject();
-    }
-
-    const QJsonObject root = loadSettingsFile();
-    if (!root.contains(imageFilename)) {
-        return QJsonObject();
-    }
-
-    const QJsonValue value = root.value(imageFilename);
-    if (!value.isObject()) {
-        return QJsonObject();
-    }
-
-    return value.toObject();
+    const QString path = sidecarPath(imagePath);
+    return !path.isEmpty() && QFile::remove(path);
 }
 
-bool ImageSettingsManager::saveImageSettings(const QString &imageFilename, const QJsonObject &settings)
+void ImageSettingsManager::removeLegacySettingsFile(const QString &folder)
 {
-    if (imageFilename.isEmpty() || m_outputFolder.isEmpty()) {
-        return false;
-    }
-
-    QJsonObject root = loadSettingsFile();
-    root[imageFilename] = settings;
-    return saveSettingsFile(root);
-}
-
-bool ImageSettingsManager::hasImageSettings(const QString &imageFilename) const
-{
-    if (imageFilename.isEmpty()) {
-        return false;
-    }
-
-    const QJsonObject root = loadSettingsFile();
-    return root.contains(imageFilename);
-}
-
-bool ImageSettingsManager::removeImageSettings(const QString &imageFilename)
-{
-    if (imageFilename.isEmpty() || m_outputFolder.isEmpty()) {
-        return false;
-    }
-
-    QJsonObject root = loadSettingsFile();
-    if (!root.contains(imageFilename)) {
-        return false;
-    }
-
-    root.remove(imageFilename);
-    return saveSettingsFile(root);
-}
-
-void ImageSettingsManager::clearAllSettings()
-{
-    const QString path = settingsFilePath();
-    if (!path.isEmpty()) {
-        QFile::remove(path);
+    if (!folder.isEmpty()) {
+        QFile::remove(QDir(folder).filePath(QLatin1String(kLegacySettingsFileName)));
     }
 }

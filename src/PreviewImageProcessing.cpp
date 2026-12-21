@@ -69,7 +69,7 @@ QImage PreviewImageProcessing::renderFull16(const superccd::SceneImage &scene,
     return render16(scene, params, fullRect(scene), QSize(scene.width, scene.height));
 }
 
-void PreviewImageProcessing::sharpen16(QImage &image, double amount)
+void PreviewImageProcessing::sharpen16(QImage &image, double amount, double gaussianSigma)
 {
     if (image.format() != QImage::Format_RGBX64) {
         image = image.convertToFormat(QImage::Format_RGBX64);
@@ -79,5 +79,7 @@ void PreviewImageProcessing::sharpen16(QImage &image, double amount)
                                 image.height(),
                                 static_cast<size_t>(image.bytesPerLine()) / sizeof(uint16_t),
                                 amount,
-                                nullptr);
+                                nullptr,
+                                1.0,
+                                gaussianSigma);
 }

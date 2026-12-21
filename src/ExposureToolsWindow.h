@@ -13,8 +13,9 @@ class QTabWidget;
 class HistogramWidget;
 class WaveformWidget;
 
-// A detached top-level window that hosts the exposure analysis tools
-// (Histogram, RGB + Luma Waveform). Each tool lives in its own tab. A
+// Hosts the exposure analysis tools (Histogram, RGB + Luma Waveform), as a
+// detached top-level window or, in the single-window layout, as a panel of
+// the main window. Each tool lives in its own tab. A
 // checkbox at the bottom of the window toggles between metering the
 // full preview image and metering only the sub-rect currently visible
 // in the preview window.

@@ -66,6 +66,11 @@ struct SceneImage {
     // rebuilt: noise is not measured there.
     std::array<float, 3> recordedCeiling = {1.0e9f, 1.0e9f, 1.0e9f};
     SceneNoiseModel noise;
+    // Scene pixels per pixel of the native 6 MP image, in each direction: 1 for
+    // a develop at native size, about 1.41 for the 12 MP reconstruction. Detail
+    // of the same real size is that much wider here, which the sharpening
+    // radius follows.
+    float detailScale = 1.0f;
 
     bool isValid() const
     {
@@ -91,6 +96,11 @@ struct EditParams {
     double vibrance = 0.0;     // -100..100
     double saturation = 0.0;   // -100..100
     double sharpenAmount = 0.0;  // 0..100
+    // The sharpening mask: false compares each pixel with its four neighbors
+    // (a fixed radius of about one pixel), true with a Gaussian blur of
+    // sharpenRadius, in pixels of the native 6 MP image.
+    bool sharpenGaussian = false;
+    double sharpenRadius = 1.0;  // 0.5..3.0
     bool reconstructHighlights = true;
     double reconstructThreshold = 92.0; // 80..100, % of the ceiling where repair starts
     double reconstructNeutralize = 60.0; // 0..100, how far saturated areas go to white
@@ -140,12 +150,19 @@ void finalizeScene(SceneImage &scene);
 // here rather than in linear light keeps it natural looking, with fine texture
 // intact. noiseCodes, when given, holds the noise level per pixel in output codes
 // for the areas where sharpening should fade out, and 0 elsewhere.
+// strengthScale weakens the pass for pixels that stand for several image pixels.
+// gaussianSigma above 0 selects the Gaussian mask of that width in pixels of the
+// given image; 0 the four-neighbor mask.
 void sharpenDisplayRgb(uint16_t *pixels,
                        int width,
                        int height,
                        size_t strideValues,
                        double amount,
-                       const float *noiseCodes);
+                       const float *noiseCodes,
+                       double strengthScale = 1.0,
+                       double gaussianSigma = 0.0);
+// Pixels the Gaussian mask reaches beyond a pixel, for the margin a tile needs.
+int sharpenMargin(double gaussianSigma);
 
 class SceneRenderer {
 public:
@@ -169,6 +186,16 @@ public:
 
 private:
     void reconstructPixel(float *camera) const;
+    // Sharpened rendering of a magnified view: sharpens at image size, then
+    // enlarges, so the view shows the sharpening of the image itself.
+    void renderMagnifiedSharp(double sourceX,
+                              double sourceY,
+                              double sourceWidth,
+                              double sourceHeight,
+                              int outWidth,
+                              int outHeight,
+                              uint16_t *output,
+                              size_t strideValues) const;
     void renderPlain(double sourceX,
                      double sourceY,
                      double sourceWidth,

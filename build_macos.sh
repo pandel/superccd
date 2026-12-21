@@ -11,7 +11,7 @@ CMAKE_GENERATOR="Unix Makefiles"
 
 # Default to Release build
 BUILD_TYPE="${BUILD_TYPE:-Release}"
-MACOS_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET:-26.0}"
+MACOS_DEPLOYMENT_TARGET="${MACOS_DEPLOYMENT_TARGET:-15.0}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -35,6 +35,47 @@ get_version() {
     grep "project(superccd2dng VERSION" "$PROJECT_DIR/CMakeLists.txt" | sed 's/.*VERSION \(.*\) LANGUAGES.*/\1/'
 }
 
+# Prints the directory with Qt6Config.cmake. A Qt6_DIR from the environment
+# is used as it is; this is only called without one. Qt can be a Homebrew keg
+# (qt@6 or qt), linked into the Homebrew prefix (/usr/local/lib/cmake/Qt6 on
+# Intel, /opt/homebrew/lib/cmake/Qt6 on Apple Silicon), or any Qt whose qmake
+# is in the PATH.
+find_qt6_dir() {
+    local candidates=()
+    local qmake_bin qt_libs
+    for qmake_bin in qmake6 qmake; do
+        if command -v "$qmake_bin" &> /dev/null; then
+            qt_libs="$("$qmake_bin" -query QT_INSTALL_LIBS 2> /dev/null)"
+            if [ -n "$qt_libs" ]; then
+                candidates+=("$qt_libs/cmake/Qt6")
+            fi
+        fi
+    done
+    candidates+=(
+        "/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
+        "/opt/homebrew/opt/qt/lib/cmake/Qt6"
+        "/opt/homebrew/lib/cmake/Qt6"
+        "/usr/local/opt/qt@6/lib/cmake/Qt6"
+        "/usr/local/opt/qt/lib/cmake/Qt6"
+        "/usr/local/lib/cmake/Qt6"
+    )
+    local path
+    for path in "${candidates[@]}"; do
+        if [ -f "$path/Qt6Config.cmake" ]; then
+            echo "$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when the given Qt6 cmake directory belongs to a Qt with the Widgets
+# module, which is all this project needs from Qt.
+qt6_has_widgets() {
+    [ -n "$1" ] && [ -f "$1/Qt6Config.cmake" ] \
+        && [ -f "$(dirname "$1")/Qt6Widgets/Qt6WidgetsConfig.cmake" ]
+}
+
 # Check for required tools
 check_dependencies() {
     info "Checking dependencies..."
@@ -45,33 +86,21 @@ check_dependencies() {
         exit 1
     fi
     
-    if ! command -v qmake &> /dev/null && ! command -v qmake6 &> /dev/null; then
-        warn "Qt not found in PATH. Attempting to locate..."
-        local qt_paths=(
-            "/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
-            "/usr/local/opt/qt@6/lib/cmake/Qt6"
-            "$HOME/Qt/6.x.x/macos/lib/cmake/Qt6"
-        )
-        for path in "${qt_paths[@]}"; do
-            if [ -d "$path" ]; then
-                export Qt6_DIR="$path"
-                info "Found Qt6 at: $path"
-                break
-            fi
-        done
+    if [ -n "$Qt6_DIR" ] && [ ! -d "$Qt6_DIR" ]; then
+        warn "Qt6_DIR is set to '$Qt6_DIR', which does not exist. Searching instead."
+        unset Qt6_DIR
     fi
-    
     if [ -z "$Qt6_DIR" ]; then
-        # Try qt6 from homebrew
-        if [ -d "/opt/homebrew/opt/qt@6/lib/cmake/Qt6" ]; then
-            export Qt6_DIR="/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
-        elif [ -d "/usr/local/opt/qt@6/lib/cmake/Qt6" ]; then
-            export Qt6_DIR="/usr/local/opt/qt@6/lib/cmake/Qt6"
+        local found_qt6_dir
+        if found_qt6_dir="$(find_qt6_dir)"; then
+            export Qt6_DIR="$found_qt6_dir"
+            info "Found Qt6 at: $Qt6_DIR"
         fi
     fi
-    
+
     if [ -z "$Qt6_DIR" ] || [ ! -d "$Qt6_DIR" ]; then
-        error "Qt6 not found. Please install with: brew install qt@6"
+        error "Qt6 not found. Install it with: brew install qt@6"
+        info "Or point to an existing Qt: Qt6_DIR=/path/to/lib/cmake/Qt6 ./build_macos.sh"
         exit 1
     fi
     
@@ -103,7 +132,16 @@ install_dependencies() {
     # Check if already installed
     local missing_deps=()
     
-    if ! brew list qt@6 &> /dev/null; then
+    # Any usable Qt 6 counts, not only the qt@6 package: a Qt6_DIR from the
+    # environment, or what find_qt6_dir finds (the qtbase package alone, a Qt
+    # linked into the Homebrew prefix, a Qt with qmake in the PATH).
+    local existing_qt6_dir="$Qt6_DIR"
+    if ! qt6_has_widgets "$existing_qt6_dir"; then
+        existing_qt6_dir="$(find_qt6_dir)" || existing_qt6_dir=""
+    fi
+    if qt6_has_widgets "$existing_qt6_dir"; then
+        info "Qt6 already present at: $existing_qt6_dir"
+    else
         missing_deps+=("qt@6")
     fi
     
@@ -123,8 +161,10 @@ install_dependencies() {
     fi
     
     # Set library paths for Homebrew
-    if [ -d "/opt/homebrew/opt/qt@6/lib/cmake/Qt6" ]; then
-        export Qt6_DIR="/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
+    if qt6_has_widgets "$existing_qt6_dir"; then
+        export Qt6_DIR="$existing_qt6_dir"
+    elif existing_qt6_dir="$(find_qt6_dir)"; then
+        export Qt6_DIR="$existing_qt6_dir"
     fi
     
     if [ -d "/opt/homebrew/opt/libraw" ]; then
@@ -221,7 +261,7 @@ build() {
     cmake --build . --config "$BUILD_TYPE" --parallel
     
     info "Build complete."
-    info "Executable: $BUILD_DIR/superccd2dng"
+    info "Executable: $BUILD_DIR/superccd2dng.app/Contents/MacOS/superccd2dng"
 }
 
 # Package the application

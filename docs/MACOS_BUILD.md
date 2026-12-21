@@ -4,7 +4,7 @@ This document describes how to build SuperCCD2DNG for macOS on Apple Silicon (M1
 
 ## Requirements
 
-- **macOS 26.0 or later** for the default Homebrew-linked build target
+- **macOS 15.0 or later** for the default Homebrew-linked build target
 - **CMake 3.16 or later**
 - **Qt 6.x** with Widgets module
 - **LibRaw** for reading Fujifilm RAF files
@@ -22,6 +22,16 @@ brew install cmake qt@6 libraw libtiff
 
 # Make Qt6 available in PATH (add to ~/.zshrc or ~/.bashrc)
 export Qt6_DIR="/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
+```
+
+Setting `Qt6_DIR` is optional. Without it, `build_macos.sh` looks for Qt 6 in this
+order: the Qt of the `qmake6` or `qmake` in the `PATH`, the Homebrew kegs `qt@6` and
+`qt`, and a Qt linked into the Homebrew prefix (`/opt/homebrew/lib/cmake/Qt6` on
+Apple Silicon, `/usr/local/lib/cmake/Qt6` on Intel). For a Qt in another place, pass
+the folder that holds `Qt6Config.cmake`:
+
+```bash
+Qt6_DIR=/path/to/lib/cmake/Qt6 ./build_macos.sh
 ```
 
 ### 2. Build the Project
@@ -66,7 +76,7 @@ cmake .. \
     -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DQt6_DIR="/opt/homebrew/opt/qt@6/lib/cmake/Qt6" \
     -DLIBRAW_ROOT="/opt/homebrew/opt/libraw" \
     -DTIFF_ROOT="/opt/homebrew/opt/libtiff"
@@ -121,7 +131,7 @@ cmake .. \
     -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
     -DQt6_DIR="/opt/homebrew/opt/qt@6/lib/cmake/Qt6"
 cmake --build . --config Release --parallel
 ```

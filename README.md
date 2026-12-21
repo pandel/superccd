@@ -188,7 +188,7 @@ The stable workflow keeps the merged data as a CFA DNG because:
 The intended post-processing workflow is:
 
 1. Convert RAF to `6MP Raw CFA DNG`
-2. Open the DNG in RawTherapee
+2. Open the DNG in RawTherapee (with `Open in RawTherapee` set, `Convert` does this itself when RawTherapee is installed)
 3. Apply the included RawTherapee profile from `RawTherapee profile\s3pro_dng.pp3`
 4. Demosaic and finish the image there
 
@@ -225,7 +225,7 @@ The included crop and rotation are already part of the profile.
 
 If you want RawTherapee to apply this profile automatically to these DNG files:
 
-1. Make the profile available to RawTherapee.
+1. Make the profile available to RawTherapee: `Tools > Install RawTherapee Profile...` copies it into RawTherapee's profile folder.
 2. In RawTherapee, open `Preferences`.
 3. Set the default processing profile for raw files to `(Dynamic)`.
 4. Open the `Dynamic Profile Rules` section.
@@ -247,8 +247,18 @@ RawPedia notes that dynamic rules are combined in list order, and later matching
 
 ## GUI Features
 
+- single-window layout with folders and image list, preview, and settings side by side; the earlier layout with separate windows is one menu item away
+- folder selection with standard folders, volumes, favorites and recent folders; the image list follows its folder
 - RAF file list with embedded thumbnails, turned upright for portrait photos, and the F200EXR film simulation, DR setting and ISO
-- independently resizable preview window for the currently selected RAF file
+- image grid with four tile sizes as an alternative to the preview
+- preview library: folders listed before are listed again without opening the raw files, and developed images show their result in the list and the grid
+- catalog with keywords, ratings and color labels (taken over once from XMP files) and a search across all known folders
+- `Catalog` entry beside the volumes that shows every image of the catalog, also those out of reach, at any catalog size
+- develop settings kept per image in a sidecar file next to it (`DSCF5577.superccd`)
+- compare view of original and edited image, side by side or with a split line, also against the camera JPEG
+- image properties window with the metadata of a file
+- preview rendered in the background, shown first without and then with noise reduction
+- the next image of the list is developed in advance and shown at once when it is selected
 - draggable and zoomable preview
 - photos open at the exposure as shot, matched to the camera's own rendering
 - Camera Raw style controls: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma, Temperature, Tint, Vibrance and Saturation
@@ -259,12 +269,15 @@ RawPedia notes that dynamic rules are combined in list order, and later matching
 - preview rotation set from the camera orientation, with manual override
 - preview export as `JPEG` or lossless `16-bit TIFF`
 - preview export at `6MP` or `12MP`
-- exposure tools window with **Histogram** and **Waveform** overlays for the live preview
+- exposure tools with **Histogram** and **Waveform** for the live preview, above the settings or in a window of their own
 - adjustable `S -> R` highlight handoff parameters
 - optional export of individual S and R plane images
 - convert current previewed RAF
 - convert all listed RAF files
+- output folder remembered, or converted files written next to their image
+- converted DNG opened in RawTherapee when it is installed, and the included RawTherapee profile installed from the `Tools` menu
 - drag-and-drop support for adding RAF files
+- the manual inside the application, under `Help > Manual`
 - save and restore default parameter values
 
 `Highlights` and `Shadows` work by area rather than by single pixel, so texture
@@ -281,6 +294,7 @@ Performance note:
 - the independent `S` and `R` RAF shots are decoded concurrently
 - an individual LibRaw decode can still contain a short single-core phase
 - repeated previews on the same file are faster
+- the finished previews of the images shown last are kept in memory, so going back to one of them is immediate
 
 ## Command Line
 

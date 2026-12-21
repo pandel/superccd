@@ -4,9 +4,12 @@
 #include "SceneRender.h"
 #include "SrMerge.h"
 
+#include <atomic>
 #include <QString>
 #include <QStringList>
 #include <QImage>
+#include <QList>
+#include <QPair>
 #include <QDateTime>
 #include <array>
 #include <memory>
@@ -118,9 +121,25 @@ public:
     static bool readMetadata(const QString &inputPath,
                              SuperCCDMetadata &metadata,
                              QString *error = nullptr);
+    // What the image list and the catalog need (camera, lens, exposure, date,
+    // orientation), read from the file header without decoding the raw data.
+    static bool readListMetadata(const QString &inputPath,
+                                 SuperCCDMetadata &metadata,
+                                 QString *error = nullptr);
     static bool copyExifMetadata(const QString &inputPath,
                                  const QString &outputPath,
                                  QString *error = nullptr);
+
+    // One block of image properties for display, such as "Camera" or "Lens".
+    struct ImagePropertyGroup {
+        QString title;
+        QList<QPair<QString, QString>> items;
+        bool collapsed = false; // Shown closed at first
+    };
+    // Everything known about a file: file data, camera, exposure, lens, and raw
+    // data, plus all tags that exiftool reports when it is installed. For an
+    // F200EXR dump the tags come from the camera JPEG of the shot.
+    static QList<ImagePropertyGroup> readImageProperties(const QString &inputPath);
 
     // FinePix F200EXR raw dumps (DSCFnnnn.RAW from the patched firmware). They
     // are plain Bayer files and go through their own decode path.
@@ -143,10 +162,25 @@ public:
 
     // Merges and demosaics to a linear float scene. The result holds the full
     // S + R range and does not depend on any develop setting.
+    // Finished scenes of the images shown last are kept, so going back to one
+    // of them costs nothing. remember = false keeps a scene out of that store,
+    // for a quick first stage that is replaced right away.
     bool renderScene(const QString &inputPath,
                      const ConversionSettings &settings,
                      superccd::SceneImagePtr &scene,
-                     QString &error);
+                     QString &error,
+                     bool remember = true);
+    // True when renderScene would return a kept scene without developing.
+    bool hasFinishedScene(const QString &inputPath, const ConversionSettings &settings) const;
+    // Develops the scene of an image that is likely to be shown next and keeps
+    // it, so that renderScene returns it at once. What the processor holds for
+    // the image in use (raw data, base scene) stays as it is; the same is kept
+    // for the image developed here. When cancel becomes true, the noise
+    // reduction is left out and nothing is kept as finished.
+    bool prefetchScene(const QString &inputPath,
+                       const ConversionSettings &settings,
+                       const std::atomic<bool> &cancel,
+                       QString &error);
 
     // Which controls do something for a file, so the window can disable the rest.
     struct ControlRelevance {
@@ -314,6 +348,30 @@ private:
     CfaPreviewCache m_cfaPreviewCache;
     std::shared_ptr<superccd::f200exr::Capture> m_f200Capture;
     BaseSceneCache m_baseScene;
+    // Develops the base scene of a file into m_baseScene unless it is there.
+    bool ensureBaseScene(const QString &inputPath,
+                         const ConversionSettings &settings,
+                         bool *reused,
+                         QString &error);
+    // Finished scenes, most recent first, matched like the base scene plus the
+    // settings renderScene applies itself. Keep sameFinishedScene in
+    // SuperCCDProcessor.cpp in step with ConversionSettings.
+    std::vector<BaseSceneCache> m_finishedScenes;
+    int findFinishedScene(const QString &inputPath, const ConversionSettings &settings) const;
+    // What is held for one image besides its finished scene. A second set is
+    // parked for the image developed in advance, or for the one left behind
+    // when that image was moved to.
+    struct WorkingState {
+        CfaPreviewCache cfa;
+        std::shared_ptr<superccd::f200exr::Capture> f200;
+        BaseSceneCache base;
+    };
+    WorkingState m_parked;
+    QString m_parkedPath;
+    QString m_workingPath;
+    void swapParkedState();
+    // Brings back the parked state when it belongs to this file.
+    void useWorkingStateFor(const QString &inputPath);
     int m_defectMapRevision = 0; // Bumped when a defect map changes
 };
 

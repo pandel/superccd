@@ -1,22 +1,42 @@
 #include "MainWindow.h"
+#include "CatalogPanel.h"
 #include "DngWriter.h"
 #include "ExposureToolsWindow.h"
+#include "FolderPanel.h"
+#include "ImagePropertiesWindow.h"
+#include "ManualWindow.h"
 #include "PresetManager.h"
 #include "ImageSettingsManager.h"
 #include "PreviewCanvas.h"
 #include "PreviewImageProcessing.h"
+#include "RawTherapeeLink.h"
+#include "ThumbnailTileDelegate.h"
 #include "TransitionCurveWidget.h"
 
+#include <QAbstractSlider>
+#include <QAbstractSpinBox>
 #include <QAction>
+#include <QActionGroup>
+#include <QGuiApplication>
+#include <QMenu>
+#include <QMenuBar>
+#include <QScopeGuard>
+#include <QScreen>
 #include <QBoxLayout>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDir>
+#include <QDirIterator>
+#include <QEventLoop>
 #include <QFileDialog>
+#include <QFileIconProvider>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QImageReader>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -24,11 +44,14 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
+#include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSignalBlocker>
@@ -37,6 +60,8 @@
 #include <QSlider>
 #include <QSettings>
 #include <QSplitter>
+#include <QStandardPaths>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QStyleOptionGroupBox>
 #include <QStringList>
@@ -94,6 +119,30 @@ int sliderFromKelvin(int kelvin)
 }
 constexpr int kItemPreviewRotationRole = Qt::UserRole + 1;
 constexpr int kItemIsF200RawRole = Qt::UserRole + 2;
+// The thumbnail for the tile view (a QPixmap), and whether the image has
+// develop settings of its own.
+constexpr int kItemThumbnailRole = Qt::UserRole + 3;
+constexpr int kItemDevelopSettingsRole = Qt::UserRole + 4;
+// An image that is no longer in its folder, shown from the library, and the
+// key of its library entry.
+constexpr int kItemMissingRole = Qt::UserRole + 5;
+constexpr int kItemLibraryKeyRole = Qt::UserRole + 6;
+// Rating (0..5) and color label of the catalog record of the image.
+constexpr int kItemRatingRole = Qt::UserRole + 7;
+constexpr int kItemLabelRole = Qt::UserRole + 8;
+// A file of the folder that is not a raw file: shown in the grid, locked.
+constexpr int kItemLockedRole = Qt::UserRole + 9;
+// Catalog view: the library was asked for the picture of this tile.
+constexpr int kItemTileTriedRole = Qt::UserRole + 10;
+// Long side of a picture shown from a locked file in the preview area.
+constexpr int kLockedPreviewSize = 2048;
+// Long side of the stored tile thumbnails, enough for the largest tiles.
+constexpr int kTileThumbnailSize = 512;
+// The catalog view: tiles this far outside the visible ones get their picture,
+// and tiles further away than the second number lose it again.
+constexpr int kTileLoadMargin = 40;
+constexpr int kTileKeepMargin = 120;
+constexpr int kTileLoadBatch = 24;
 
 // Files the app opens: S3 Pro / S5 Pro RAF, and F200EXR RAW dumps.
 bool isSupportedInputFile(const QString &file)
@@ -101,6 +150,38 @@ bool isSupportedInputFile(const QString &file)
     return file.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive) ||
         SuperCCDProcessor::isF200ExrRaw(file);
 }
+
+// Keeps the mouse wheel from changing a control, so the wheel scrolls the
+// settings column even while the pointer is over a slider.
+class WheelIgnoreFilter : public QObject
+{
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::Wheel) {
+            // Ignored events travel on to the parent, here the scroll area.
+            event->ignore();
+            return true;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
+// Results the list loader may have waiting before it pauses, so that it does
+// not read far ahead of what the window has taken up.
+constexpr int kListLoaderBacklog = 24;
+constexpr int kFolderRescanDelayMs = 1000;
+constexpr int kMaximumRecentLibraries = 5;
+// Most images a search lists; each takes a thumbnail in memory.
+constexpr int kMaximumSearchResults = 400;
+constexpr int kCatalogFlushDelayMs = 1500;
+// Share of the current zoom that one wheel notch adds or takes away.
+constexpr double kWheelZoomSharePerNotch = 0.06;
+constexpr uint kRenderThreadStackBytes = 16u * 1024u * 1024u;
+const char kPreviewCanvasStyle[] = "background:#202020; color:#d0d0d0; border:1px solid #505050;";
 
 enum class PreviewExportSize {
     FullSize = 0,
@@ -166,9 +247,59 @@ int sliderFromMergeStart(double start)
 }
 } // namespace
 
+// The conversion settings stored in a preset or in the sidecar of an image.
+ConversionSettings conversionSettingsFromJson(const QJsonObject &presetData)
+{
+    ConversionSettings settings;
+    settings.exportMode = ExportMode::RawCfa6MP;
+    settings.rTransitionStart = presetData.value(QStringLiteral("rTransitionStart")).toDouble(kDefaultMergeStart);
+    settings.rTransitionDelay = presetData.value(QStringLiteral("rTransitionDelay")).toDouble(kDefaultMergeWidth);
+    settings.rTransitionSmoothness = presetData.value(QStringLiteral("rTransitionSmoothness")).toDouble(0.5);
+    settings.rLumaNoiseReduction = presetData.value(QStringLiteral("rLumaNoiseReduction")).toDouble(0.0);
+    settings.chromaNoiseReduction = presetData.value(QStringLiteral("chromaNoiseReduction")).toDouble(0.5);
+    settings.lumaNoiseReduction = presetData.value(QStringLiteral("lumaNoiseReduction")).toDouble(0.5);
+    settings.removeDefects = presetData.value(QStringLiteral("removeDefects")).toBool(true);
+    settings.correctPreviewOutliers = presetData.value(QStringLiteral("correctPreviewOutliers")).toBool(false);
+    return settings;
+}
+
+// The values the controls hold after MainWindow::applyParameterSettings and
+// MainWindow::currentSettings returns: the sliders step in whole percent. Keep
+// in step with those two.
+ConversionSettings asHeldByControls(ConversionSettings settings)
+{
+    const auto percent = [](double value, int minimum) {
+        return static_cast<double>(
+                   std::clamp(static_cast<int>(value * 100.0 + 0.5), minimum, 100)) / 100.0;
+    };
+    settings.rTransitionStart = mergeStartFromSlider(sliderFromMergeStart(settings.rTransitionStart));
+    settings.rTransitionDelay = percent(settings.rTransitionDelay, 1);
+    settings.rTransitionSmoothness = percent(settings.rTransitionSmoothness, 0);
+    settings.rLumaNoiseReduction = percent(settings.rLumaNoiseReduction, 0);
+    settings.chromaNoiseReduction = percent(settings.chromaNoiseReduction, 0);
+    settings.lumaNoiseReduction = percent(settings.lumaNoiseReduction, 0);
+    return settings;
+}
+
 QSettings appSettings()
 {
     return QSettings(QStringLiteral("superccd"), QStringLiteral("superccd2dng"));
+}
+
+bool isMissingItem(const QListWidgetItem *item)
+{
+    return item && item->data(kItemMissingRole).toBool();
+}
+
+bool isLockedItem(const QListWidgetItem *item)
+{
+    return item && item->data(kItemLockedRole).toBool();
+}
+
+// An entry that is only shown: nothing is developed, converted or exported.
+bool isPassiveItem(const QListWidgetItem *item)
+{
+    return isMissingItem(item) || isLockedItem(item);
 }
 
 QString listItemPath(const QListWidgetItem *item)
@@ -207,6 +338,30 @@ QImage rotatedThumbnail(const QImage &thumbnail, int rotation)
         return thumbnail;
     }
     return thumbnail.transformed(QTransform().rotate(rotation));
+}
+
+// What the list shows for a file, read from the raw file itself: the preview
+// the camera stored in it and the shooting data. Safe to call from any thread.
+PreviewLibrary::Entry readListEntryFromRaw(const QString &file, QString *problems)
+{
+    PreviewLibrary::Entry entry;
+    QImage thumbnail;
+    QString thumbnailError;
+    QString metadataError;
+    SuperCCDProcessor::extractEmbeddedThumbnail(file, thumbnail, &thumbnailError);
+    SuperCCDProcessor::readListMetadata(file, entry.metadata, &metadataError);
+    entry.rotation = previewRotationFromMetadata(entry.metadata);
+    entry.preview = PreviewLibrary::reduced(rotatedThumbnail(thumbnail, entry.rotation));
+    entry.isF200Dump = SuperCCDProcessor::isF200ExrDump(file);
+    if (problems) {
+        if (!thumbnailError.isEmpty()) {
+            *problems += QStringLiteral("\nThumbnail error: %1").arg(thumbnailError);
+        }
+        if (!metadataError.isEmpty()) {
+            *problems += QStringLiteral("\nMetadata error: %1").arg(metadataError);
+        }
+    }
+    return entry;
 }
 
 QString displayCameraModel(const SuperCCDMetadata &metadata)
@@ -328,6 +483,7 @@ QWidget *createFileListRow(const QString &displayName,
     layout->setSpacing(8);
 
     QLabel *thumbLabel = new QLabel(row);
+    thumbLabel->setObjectName(QStringLiteral("thumbLabel"));
     thumbLabel->setFixedSize(96, 64);
     thumbLabel->setAlignment(Qt::AlignCenter);
     thumbLabel->setStyleSheet(QStringLiteral("background:#2a2a2a; border:1px solid #505050;"));
@@ -338,6 +494,18 @@ QWidget *createFileListRow(const QString &displayName,
     } else {
         thumbLabel->setText(QStringLiteral("No\nthumb"));
     }
+    // Mark for images with develop settings of their own, shown by
+    // MainWindow::updateDevelopBadge().
+    constexpr int kBadgeSize = 18;
+    QLabel *badge = new QLabel(QString(QChar(0x2699)), thumbLabel);
+    badge->setObjectName(QStringLiteral("developBadge"));
+    badge->setAlignment(Qt::AlignCenter);
+    badge->setFixedSize(kBadgeSize, kBadgeSize);
+    badge->move(thumbLabel->width() - kBadgeSize - 2, 2);
+    badge->setStyleSheet(QStringLiteral(
+        "background: rgba(0,0,0,190); border: 1px solid #ffd060; border-radius: 9px;"
+        " color: #ffd060; font-size: 12px;"));
+    badge->hide();
 
     QWidget *textContainer = new QWidget(row);
     auto *textLayout = new QVBoxLayout(textContainer);
@@ -441,6 +609,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_exportRafButton(new QPushButton(tr("Export RAF"), this))
     , m_exportAllRafButton(new QPushButton(tr("Export All RAF"), this))
     , m_exportPlaneImagesCheckBox(new QCheckBox(tr("Export S/R Planes"), this))
+    , m_openInRawTherapeeCheckBox(new QCheckBox(tr("Open in RawTherapee"), this))
     , m_presetCombo(new QComboBox(this))
     , m_savePresetButton(new QPushButton(tr("Save current"), this))
     , m_resetPresetButton(new QPushButton(tr("Reset"), this))
@@ -470,7 +639,277 @@ MainWindow::MainWindow(QWidget *parent)
     m_previewWindow->resize(1000, 760);
     QVBoxLayout *previewWindowLayout = new QVBoxLayout(m_previewWindow);
     previewWindowLayout->setContentsMargins(0, 0, 0, 0);
-    previewWindowLayout->addWidget(m_previewScrollArea);
+
+    // Preview panel: the edited view and, for the side-by-side comparison, a
+    // second view of the same scene with neutral develop settings. The panel
+    // sits in the main window or in the preview window, depending on the layout.
+    m_previewPanel = new QWidget(this);
+    m_compareCombo = new QComboBox(m_previewPanel);
+    m_compareCombo->addItem(tr("Off"), static_cast<int>(CompareMode::Off));
+    m_compareCombo->addItem(tr("Side by side"), static_cast<int>(CompareMode::SideBySide));
+    m_compareCombo->addItem(tr("Split line"), static_cast<int>(CompareMode::Split));
+    m_compareCombo->addItem(tr("Camera JPEG, side by side"),
+                            static_cast<int>(CompareMode::JpegSideBySide));
+    m_compareCombo->addItem(tr("Camera JPEG, split line"),
+                            static_cast<int>(CompareMode::JpegSplit));
+    m_compareCombo->setToolTip(
+        tr("Compares the edited image with the same image at neutral develop settings, "
+           "or with the camera JPEG of the same name next to the raw file. Side by side "
+           "shows both images with linked zoom and scrolling. Split line shows the "
+           "reference left of a line that can be dragged with the mouse."));
+    m_originalScrollArea = new QScrollArea(m_previewPanel);
+    m_originalCanvas = new PreviewCanvas(m_originalScrollArea);
+    m_originalCanvas->setStyleSheet(QString::fromLatin1(kPreviewCanvasStyle));
+    m_originalScrollArea->setWidget(m_originalCanvas);
+    m_originalScrollArea->setWidgetResizable(false);
+    // The image sits in the middle of a dark surround, like the canvas itself.
+    for (QScrollArea *area : {m_previewScrollArea, m_originalScrollArea}) {
+        area->setAlignment(Qt::AlignCenter);
+        QPalette surround = area->viewport()->palette();
+        surround.setColor(QPalette::Window, QColor(0x20, 0x20, 0x20));
+        area->viewport()->setPalette(surround);
+        area->viewport()->setBackgroundRole(QPalette::Window);
+        area->viewport()->setAutoFillBackground(true);
+    }
+    for (PreviewCanvas *canvas : {m_previewLabel, m_originalCanvas}) {
+        canvas->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(canvas, &QWidget::customContextMenuRequested, this,
+                [this, canvas](const QPoint &position) {
+                    if (hasCurrentPreview()) {
+                        showImageContextMenu(m_lastPreviewedInputPath,
+                                             canvas->mapToGlobal(position));
+                    }
+                });
+    }
+    m_fileList->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_fileList, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint &position) {
+                if (const QListWidgetItem *item = m_fileList->itemAt(position)) {
+                    showImageContextMenu(listItemPath(item),
+                                         m_fileList->viewport()->mapToGlobal(position));
+                }
+            });
+    m_originalScrollArea->viewport()->installEventFilter(this);
+    m_originalCanvas->installEventFilter(this);
+    {
+        // Switch between the preview and the tile view, followed by the
+        // controls of the view that is shown.
+        m_previewViewButton = new QPushButton(tr("Preview"), m_previewPanel);
+        m_gridViewButton = new QPushButton(tr("Grid"), m_previewPanel);
+        m_previewViewButton->setCheckable(true);
+        m_gridViewButton->setCheckable(true);
+        m_previewViewButton->setToolTip(tr("The preview of the selected image."));
+        m_gridViewButton->setToolTip(
+            tr("The images of the list as tiles. Double-click a tile to open its preview."));
+        connect(m_previewViewButton, &QPushButton::clicked, this,
+                [this]() { setCenterView(CenterView::Preview); });
+        connect(m_gridViewButton, &QPushButton::clicked, this,
+                [this]() { setCenterView(CenterView::Grid); });
+
+        m_compareControls = new QWidget(m_previewPanel);
+        QHBoxLayout *compareLayout = new QHBoxLayout(m_compareControls);
+        compareLayout->setContentsMargins(0, 0, 0, 0);
+        compareLayout->addWidget(new QLabel(tr("Compare:"), m_compareControls));
+        compareLayout->addWidget(m_compareCombo);
+
+        m_tileSizeCombo = new QComboBox(m_previewPanel);
+        m_tileSizeCombo->addItem(tr("Small"), 120);
+        m_tileSizeCombo->addItem(tr("Medium"), 180);
+        m_tileSizeCombo->addItem(tr("Large"), 260);
+        m_tileSizeCombo->addItem(tr("Extra large"), 360);
+        m_tileSizeCombo->setToolTip(tr("Size of the tiles: smaller tiles show more images at once."));
+        m_gridControls = new QWidget(m_previewPanel);
+        QHBoxLayout *gridLayout = new QHBoxLayout(m_gridControls);
+        gridLayout->setContentsMargins(0, 0, 0, 0);
+        gridLayout->addWidget(new QLabel(tr("Tile size:"), m_gridControls));
+        gridLayout->addWidget(m_tileSizeCombo);
+        m_otherFilesCheckBox = new QCheckBox(tr("Other files"), m_gridControls);
+        m_otherFilesCheckBox->setToolTip(
+            tr("Also shows the files of the folder that are not raw files, such as JPEGs, "
+               "marked with a lock. They can be looked at, but are not worked on and do not "
+               "enter the catalog."));
+        m_otherFilesCheckBox->setChecked(
+            appSettings().value(QStringLiteral("ui/showOtherFiles"), false).toBool());
+        gridLayout->addSpacing(12);
+        gridLayout->addWidget(m_otherFilesCheckBox);
+        connect(m_otherFilesCheckBox, &QCheckBox::toggled, this, [this](bool shown) {
+            appSettings().setValue(QStringLiteral("ui/showOtherFiles"), shown);
+            refreshOtherFiles();
+        });
+        connect(m_tileSizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int index) { setGridTileSize(m_tileSizeCombo->itemData(index).toInt()); });
+
+        // Zoom of the preview: a second handle on the zoom of the settings.
+        m_zoomControls = new QWidget(m_previewPanel);
+        m_barZoomSlider = new QSlider(Qt::Horizontal, m_zoomControls);
+        m_barZoomSlider->setRange(m_previewZoomSlider->minimum(), m_previewZoomSlider->maximum());
+        m_barZoomSlider->setValue(m_previewZoomSlider->value());
+        m_barZoomSlider->setToolTip(tr("Zoom of the preview."));
+        m_barZoomLabel = new QLabel(m_zoomControls);
+        m_barZoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_barZoomLabel->setMinimumWidth(m_barZoomLabel->fontMetrics().horizontalAdvance(
+            QStringLiteral("400%")));
+        m_barZoomLabel->setText(QStringLiteral("%1%").arg(m_previewZoomSlider->value()));
+        QPushButton *fitButton = new QPushButton(tr("Fit"), m_zoomControls);
+        fitButton->setToolTip(tr("Shows the whole image."));
+        QHBoxLayout *zoomLayout = new QHBoxLayout(m_zoomControls);
+        zoomLayout->setContentsMargins(0, 0, 0, 0);
+        zoomLayout->addWidget(new QLabel(tr("Zoom:"), m_zoomControls));
+        zoomLayout->addWidget(m_barZoomSlider, 1);
+        zoomLayout->addWidget(m_barZoomLabel);
+        zoomLayout->addWidget(fitButton);
+        // The slider covers 5% to 400%, so a single step of it is hard to hit.
+        QPushButton *actualSizeButton = new QPushButton(tr("100%"), m_zoomControls);
+        actualSizeButton->setToolTip(
+            tr("Shows the image at its actual size, one image pixel per screen pixel."));
+        zoomLayout->addWidget(actualSizeButton);
+        connect(actualSizeButton, &QPushButton::clicked, this,
+                [this]() { m_previewZoomSlider->setValue(100); });
+        connect(m_barZoomSlider, &QSlider::valueChanged, m_previewZoomSlider, &QSlider::setValue);
+        connect(m_previewZoomSlider, &QSlider::valueChanged, this, [this](int value) {
+            m_barZoomSlider->setValue(value);
+            m_barZoomLabel->setText(QStringLiteral("%1%").arg(value));
+        });
+        connect(fitButton, &QPushButton::clicked, this, &MainWindow::fitPreviewToView);
+
+        // The columns beside the preview can be put away for more room.
+        m_leftPanelButton = new QPushButton(tr("Folders"), m_previewPanel);
+        m_rightPanelButton = new QPushButton(tr("Settings"), m_previewPanel);
+        m_leftPanelButton->setCheckable(true);
+        m_rightPanelButton->setCheckable(true);
+        m_leftPanelButton->setToolTip(tr("Shows or hides the folders and the image list."));
+        m_rightPanelButton->setToolTip(tr("Shows or hides the exposure tools and the settings."));
+        connect(m_leftPanelButton, &QPushButton::clicked, this,
+                [this](bool visible) { setSidePanelsVisible(visible, m_rightPanelVisible); });
+        connect(m_rightPanelButton, &QPushButton::clicked, this,
+                [this](bool visible) { setSidePanelsVisible(m_leftPanelVisible, visible); });
+
+        QHBoxLayout *compareBar = new QHBoxLayout;
+        compareBar->setContentsMargins(6, 4, 6, 0);
+        compareBar->addWidget(m_leftPanelButton);
+        compareBar->addSpacing(12);
+        compareBar->addWidget(m_previewViewButton);
+        compareBar->addWidget(m_gridViewButton);
+        compareBar->addSpacing(12);
+        compareBar->addWidget(m_compareControls);
+        compareBar->addWidget(m_gridControls);
+        compareBar->addStretch(1);
+        compareBar->addWidget(m_zoomControls, 1);
+        compareBar->addSpacing(12);
+        compareBar->addWidget(m_rightPanelButton);
+
+        // The tile view shows the entries of the image list and shares its
+        // selection, so both always agree.
+        m_tileDelegate = new ThumbnailTileDelegate(Qt::UserRole, kItemThumbnailRole,
+                                                   kItemDevelopSettingsRole, kItemMissingRole,
+                                                   kItemRatingRole, kItemLabelRole, this);
+        m_tileDelegate->setLockedRole(kItemLockedRole);
+        m_gridView = new QListView(m_previewPanel);
+        m_gridView->setModel(m_fileList->model());
+        m_gridView->setSelectionModel(m_fileList->selectionModel());
+        m_gridView->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        connect(m_fileList, &QListWidget::itemSelectionChanged, this,
+                &MainWindow::updateCatalogPanel);
+        m_gridView->setItemDelegate(m_tileDelegate);
+        m_gridView->setViewMode(QListView::IconMode);
+        m_gridView->setResizeMode(QListView::Adjust);
+        m_gridView->setMovement(QListView::Static);
+        m_gridView->setUniformItemSizes(true);
+        m_gridView->setSpacing(4);
+        m_gridView->setMouseTracking(true);
+        m_gridView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_gridView->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_gridView->setContextMenuPolicy(Qt::CustomContextMenu);
+        {
+            QPalette gridPalette = m_gridView->palette();
+            gridPalette.setColor(QPalette::Base, QColor(0x20, 0x20, 0x20));
+            gridPalette.setColor(QPalette::Text, QColor(0xd0, 0xd0, 0xd0));
+            m_gridView->setPalette(gridPalette);
+        }
+        const auto openPreview = [this](const QModelIndex &index) {
+            if (index.isValid()) {
+                m_fileList->setCurrentRow(index.row());
+                setCenterView(CenterView::Preview);
+            }
+        };
+        connect(m_gridView, &QListView::doubleClicked, this, openPreview);
+        connect(m_gridView, &QListView::activated, this, openPreview);
+        connect(m_gridView, &QWidget::customContextMenuRequested, this,
+                [this](const QPoint &position) {
+                    const QModelIndex index = m_gridView->indexAt(position);
+                    if (index.isValid()) {
+                        showImageContextMenu(listItemPath(m_fileList->item(index.row())),
+                                             m_gridView->viewport()->mapToGlobal(position));
+                    }
+                });
+
+        m_originalPane = new QWidget(m_previewPanel);
+        QVBoxLayout *originalLayout = new QVBoxLayout(m_originalPane);
+        originalLayout->setContentsMargins(0, 0, 0, 0);
+        originalLayout->setSpacing(2);
+        m_originalPaneLabel = new QLabel(tr("Original"), m_originalPane);
+        m_originalPaneLabel->setAlignment(Qt::AlignCenter);
+        originalLayout->addWidget(m_originalPaneLabel);
+        originalLayout->addWidget(m_originalScrollArea, 1);
+
+        QWidget *editedPane = new QWidget(m_previewPanel);
+        QVBoxLayout *editedLayout = new QVBoxLayout(editedPane);
+        editedLayout->setContentsMargins(0, 0, 0, 0);
+        editedLayout->setSpacing(2);
+        m_editedPaneLabel = new QLabel(tr("Edited"), editedPane);
+        m_editedPaneLabel->setAlignment(Qt::AlignCenter);
+        editedLayout->addWidget(m_editedPaneLabel);
+        editedLayout->addWidget(m_previewScrollArea, 1);
+
+        // Equal stretch keeps both views the same size, so their scroll
+        // ranges match.
+        QWidget *previewPage = new QWidget(m_previewPanel);
+        QHBoxLayout *panesLayout = new QHBoxLayout(previewPage);
+        panesLayout->setContentsMargins(0, 0, 0, 0);
+        panesLayout->setSpacing(4);
+        panesLayout->addWidget(m_originalPane, 1);
+        panesLayout->addWidget(editedPane, 1);
+
+        QVBoxLayout *panelLayout = new QVBoxLayout(m_previewPanel);
+        panelLayout->setContentsMargins(0, 0, 0, 0);
+        panelLayout->setSpacing(4);
+        panelLayout->addLayout(compareBar);
+        m_centerStack = new QStackedWidget(m_previewPanel);
+        m_centerStack->addWidget(previewPage);
+        m_centerStack->addWidget(m_gridView);
+        panelLayout->addWidget(m_centerStack, 1);
+    }
+
+    // Folder selection of the single-window layout: choosing a folder lists
+    // its raw files.
+    m_folderPanel = new FolderPanel(this);
+    connect(m_folderPanel, &FolderPanel::folderSelected, this, &MainWindow::loadFolder);
+    connect(m_folderPanel, &FolderPanel::catalogSelected, this, [this](bool clicked) {
+        // A click on the selected entry brings the catalog back after a search.
+        if (!clicked || !m_catalogView) {
+            showCatalog();
+        }
+    });
+    m_tileWindowTimer = new QTimer(this);
+    m_tileWindowTimer->setSingleShot(true);
+    m_tileWindowTimer->setInterval(60);
+    connect(m_tileWindowTimer, &QTimer::timeout, this, &MainWindow::updateTileWindow);
+    const auto tileWindowChanged = [this]() {
+        if (m_catalogView) {
+            m_tileWindowTimer->start();
+        }
+    };
+    connect(m_gridView->verticalScrollBar(), &QScrollBar::valueChanged, this, tileWindowChanged);
+    connect(m_gridView->verticalScrollBar(), &QScrollBar::rangeChanged, this, tileWindowChanged);
+    // New files in the listed folder show up by themselves. A copy takes a
+    // while, so the folder is looked at again a moment after each change.
+    m_folderWatcher = new QFileSystemWatcher(this);
+    m_folderRescanTimer = new QTimer(this);
+    m_folderRescanTimer->setSingleShot(true);
+    m_folderRescanTimer->setInterval(kFolderRescanDelayMs);
+    connect(m_folderWatcher, &QFileSystemWatcher::directoryChanged, m_folderRescanTimer,
+            QOverload<>::of(&QTimer::start));
+    connect(m_folderRescanTimer, &QTimer::timeout, this, &MainWindow::rescanFolder);
 
     m_exposureToolsWindow->hide();
     m_showExposureToolsCheckBox->setToolTip(
@@ -481,6 +920,22 @@ MainWindow::MainWindow(QWidget *parent)
     QPushButton *removeFilesButton = new QPushButton(tr("Remove Selected"), this);
     QPushButton *removeAllFilesButton = new QPushButton(tr("Remove All"), this);
     QPushButton *selectFolderButton = new QPushButton(tr("Select"), this);
+    m_selectOutputFolderButton = selectFolderButton;
+    m_outputInSourceFolderCheckBox = new QCheckBox(tr("Same folder as the image"), this);
+    m_outputInSourceFolderCheckBox->setToolTip(
+        tr("Convert and Export RAF write next to the image they are made from, "
+           "instead of into the output folder."));
+    m_outputInSourceFolderCheckBox->setChecked(
+        appSettings().value(QStringLiteral("convert/outputInSourceFolder"), false).toBool());
+    connect(m_outputInSourceFolderCheckBox, &QCheckBox::toggled, this, [this](bool checked) {
+        appSettings().setValue(QStringLiteral("convert/outputInSourceFolder"), checked);
+        updateControls(m_busy);
+    });
+    // The output folder is kept from one start to the next.
+    m_outputFolder->setText(appSettings().value(QStringLiteral("convert/outputFolder")).toString());
+    connect(m_outputFolder, &QLineEdit::textChanged, this, [](const QString &folder) {
+        appSettings().setValue(QStringLiteral("convert/outputFolder"), folder.trimmed());
+    });
     QLabel *warmupNoteLabel = new QLabel(
         tr("Note: the first preview or conversion for a RAF file is slower because the app has to decode and cache the raw data."),
         this);
@@ -548,7 +1003,14 @@ MainWindow::MainWindow(QWidget *parent)
            "preview and JPEG/TIFF preview exports, not DNG."));
     m_autoPreviewCheckBox->setChecked(kDefaultAutoPreview);
     m_exportPlaneImagesCheckBox->setChecked(false);
-    m_fileList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_openInRawTherapeeCheckBox->setChecked(
+        appSettings().value(QStringLiteral("convert/openInRawTherapee"), false).toBool());
+    connect(m_openInRawTherapeeCheckBox, &QCheckBox::toggled, this, [](bool checked) {
+        appSettings().setValue(QStringLiteral("convert/openInRawTherapee"), checked);
+    });
+    // Several images can be selected, to set their catalog data together. The
+    // preview and the develop settings follow the current one.
+    m_fileList->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_fileList->setIconSize(QSize(96, 96));
     m_fileList->setUniformItemSizes(false);
     m_fileList->setWordWrap(true);
@@ -556,10 +1018,9 @@ MainWindow::MainWindow(QWidget *parent)
     m_fileList->setDropIndicatorShown(true);
     m_previewLabel->setMinimumSize(480, 480);
     m_previewLabel->setAlignment(Qt::AlignCenter);
-    m_previewLabel->setStyleSheet(QStringLiteral("background:#202020; color:#d0d0d0; border:1px solid #505050;"));
+    m_previewLabel->setStyleSheet(QString::fromLatin1(kPreviewCanvasStyle));
     m_previewLabel->setText(tr("Preview not generated."));
     m_previewLabel->setMouseTracking(true);
-    m_previewScrollArea->setBackgroundRole(QPalette::Dark);
     m_previewScrollArea->setWidget(m_previewLabel);
     m_previewScrollArea->setWidgetResizable(false);
     m_previewScrollArea->viewport()->installEventFilter(this);
@@ -568,6 +1029,12 @@ MainWindow::MainWindow(QWidget *parent)
     m_statusClearTimer->setSingleShot(true);
     m_autoPreviewTimer->setSingleShot(true);
     m_autoPreviewTimer->setInterval(250);
+    // The next image is developed once the selected one has been on screen
+    // for a moment, to stay out of the way of changes made right after it shows.
+    m_prefetchTimer = new QTimer(this);
+    m_prefetchTimer->setSingleShot(true);
+    m_prefetchTimer->setInterval(400);
+    connect(m_prefetchTimer, &QTimer::timeout, this, &MainWindow::startPrefetch);
     m_exposureScopeTimer->setSingleShot(true);
     // 75 ms is fast enough to feel live (≈13 Hz) while reducing the
     // number of full-image applyDisplayAdjustments() rebuilds per
@@ -625,24 +1092,40 @@ MainWindow::MainWindow(QWidget *parent)
     
     
 
-    QHBoxLayout *fileButtonsLayout = new QHBoxLayout;
-    fileButtonsLayout->addWidget(addFilesButton);
-    fileButtonsLayout->addWidget(removeFilesButton);
-    fileButtonsLayout->addWidget(removeAllFilesButton);
-    fileButtonsLayout->addStretch();
+    // The button rows are grids, so applyLayoutMode() can wrap them for the
+    // narrow left column of the single-window layout.
+    m_fileButtons = {addFilesButton, removeFilesButton, removeAllFilesButton};
+    m_convertButtons = {m_convertCurrentButton, m_convertAllButton, m_exportRafButton,
+                        m_exportAllRafButton, m_exportPlaneImagesCheckBox,
+                        m_openInRawTherapeeCheckBox};
+    m_fileButtonsLayout = new QGridLayout;
+    m_convertButtonsLayout = new QGridLayout;
 
-    QHBoxLayout *convertButtonsLayout = new QHBoxLayout;
-    convertButtonsLayout->addWidget(m_convertCurrentButton);
-    convertButtonsLayout->addWidget(m_convertAllButton);
-    convertButtonsLayout->addWidget(m_exportRafButton);
-    convertButtonsLayout->addWidget(m_exportAllRafButton);
-    convertButtonsLayout->addWidget(m_exportPlaneImagesCheckBox);
-    convertButtonsLayout->addStretch();
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(tr("Search the catalog"));
+    m_searchEdit->setClearButtonEnabled(true);
+    m_searchEdit->setToolTip(
+        tr("Finds images in all folders the catalog knows. Type words and press Return; "
+           "every word has to match the file name, folder, a keyword, the camera, the lens "
+           "or the date (2011-07). rating:3 asks for at least three stars, label:red for "
+           "a color label, iso:400 for that ISO. Clear the field to return to the folder."));
+    connect(m_searchEdit, &QLineEdit::returnPressed, this,
+            [this]() { runSearch(m_searchEdit->text()); });
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+        if (text.isEmpty() && m_searchActive) {
+            endSearch();
+        }
+    });
+    m_catalogFlushTimer = new QTimer(this);
+    m_catalogFlushTimer->setSingleShot(true);
+    m_catalogFlushTimer->setInterval(kCatalogFlushDelayMs);
+    connect(m_catalogFlushTimer, &QTimer::timeout, this, [this]() { m_catalog.flush(); });
 
     QVBoxLayout *leftLayout = new QVBoxLayout;
-    leftLayout->addLayout(fileButtonsLayout);
+    leftLayout->addWidget(m_searchEdit);
+    leftLayout->addLayout(m_fileButtonsLayout);
     leftLayout->addWidget(m_fileList, 1);
-    leftLayout->addLayout(convertButtonsLayout);
+    leftLayout->addLayout(m_convertButtonsLayout);
 
     // Transition controls group box (collapsible via the group's built-in checkable title)
     QGroupBox *transitionGroup = new QGroupBox(tr("Transition Settings"), this);
@@ -873,6 +1356,37 @@ MainWindow::MainWindow(QWidget *parent)
                          "deep shadows and in highlights that come from the noisier "
                          "R photosites."),
                       0, 100, 0, 1.0, 0, detailLayout);
+    // The mask the sharpening compares each pixel with.
+    m_sharpenMaskCombo = new QComboBox(this);
+    m_sharpenMaskCombo->addItem(tr("Classic (1 pixel)"), false);
+    m_sharpenMaskCombo->addItem(tr("Gaussian"), true);
+    m_sharpenMaskCombo->setToolTip(
+        tr("Classic compares each pixel with its four neighbors, a fixed radius of about "
+           "one pixel. Gaussian compares it with a soft blur of the radius set below, "
+           "which lifts detail that is wider than a pixel."));
+    {
+        QHBoxLayout *row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(4);
+        QLabel *rowLabel = new QLabel(tr("Mask:"), this);
+        rowLabel->setMinimumWidth(90);
+        row->addWidget(rowLabel);
+        row->addWidget(m_sharpenMaskCombo, 0);
+        row->addStretch();
+        detailLayout->addLayout(row);
+    }
+    addDevelopControl(Develop::SharpenRadius, "developSharpenRadius", tr("Radius:"),
+                      tr("Radius of the Gaussian mask, in pixels of the native 6 MP image; "
+                         "for the 12 MP reconstruction it is converted, so the same value "
+                         "sharpens the same detail. Larger values lift coarser detail and "
+                         "show more when the image is viewed reduced; with strong "
+                         "sharpening they leave halos along edges."),
+                      5, 30, 10, 10.0, 1, detailLayout);
+    connect(m_sharpenMaskCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) {
+                updateSharpenControls();
+                onDevelopChanged();
+            });
 
     // Noise reduction works on the scene, so a change develops the preview again
     // (the develop itself is reused; only the filter runs).
@@ -942,9 +1456,25 @@ MainWindow::MainWindow(QWidget *parent)
     }
     previewControlsLayout->addRow(m_autoPreviewCheckBox);
 
-    // Wrap preview group in scrollable area - constrain height to ~2 sliders tall
+    // The transition and preview groups scroll together, so the develop
+    // sliders keep their room when the exposure tools sit above the settings.
+    QWidget *settingsGroups = new QWidget(this);
+    QVBoxLayout *settingsGroupsLayout = new QVBoxLayout(settingsGroups);
+    settingsGroupsLayout->setContentsMargins(0, 0, 0, 0);
+    settingsGroupsLayout->addWidget(transitionGroup);
+    settingsGroupsLayout->addWidget(previewGroup);
+    settingsGroupsLayout->addStretch();
+    // Sliders, spin boxes, and combo boxes would otherwise take the wheel.
+    WheelIgnoreFilter *wheelFilter = new WheelIgnoreFilter(this);
+    for (QWidget *control : settingsGroups->findChildren<QWidget *>()) {
+        if (qobject_cast<QAbstractSlider *>(control) || qobject_cast<QAbstractSpinBox *>(control)
+            || qobject_cast<QComboBox *>(control)) {
+            control->installEventFilter(wheelFilter);
+        }
+    }
     QScrollArea *previewScrollArea = new QScrollArea(this);
-    previewScrollArea->setWidget(previewGroup);
+    m_settingsScrollArea = previewScrollArea;
+    previewScrollArea->setWidget(settingsGroups);
     previewScrollArea->setWidgetResizable(true);
     previewScrollArea->setFrameShape(QFrame::NoFrame);
     previewScrollArea->setMinimumHeight(60);  // About 2 slider rows tall
@@ -961,7 +1491,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     QFormLayout *optionsLayout = new QFormLayout;
     optionsLayout->addRow(tr("Output folder:"), outputFolderLayout);
-    optionsLayout->addRow(transitionGroup);
+    optionsLayout->addRow(QString(), m_outputInSourceFolderCheckBox);
     optionsLayout->addRow(previewScrollArea);
 
     QHBoxLayout *presetLayout = new QHBoxLayout;
@@ -978,8 +1508,8 @@ MainWindow::MainWindow(QWidget *parent)
     previewButtonsLayout->addWidget(m_showPreviewButton);
     previewButtonsLayout->addWidget(m_previewButton);
     previewButtonsLayout->addWidget(m_exportPreviewButton);
-    QPushButton *showExposureToolsButton = new QPushButton(tr("Show Exposure Tools"), this);
-    previewButtonsLayout->addWidget(showExposureToolsButton);
+    m_showExposureToolsButton = new QPushButton(tr("Show Exposure Tools"), this);
+    previewButtonsLayout->addWidget(m_showExposureToolsButton);
     rightLayout->addLayout(previewButtonsLayout);
     rightLayout->addWidget(warmupNoteLabel);
 
@@ -990,23 +1520,96 @@ MainWindow::MainWindow(QWidget *parent)
     rightContainer->setLayout(rightLayout);
     rightContainer->setMinimumWidth(460);
     
-    QSplitter *topSplitter = new QSplitter(Qt::Horizontal, this);
-    topSplitter->addWidget(leftContainer);
-    topSplitter->addWidget(rightContainer);
-    
-    // Set initial sizes with RAF list getting more space
-    QList<int> splitterSizes;
-    splitterSizes.append(460);
-    splitterSizes.append(460);
-    topSplitter->setSizes(splitterSizes);
-    topSplitter->setStretchFactor(0, 2);  // RAF list gets more stretch
-    topSplitter->setStretchFactor(1, 1);  // Controls gets less stretch
-    topSplitter->setCollapsible(0, false);
-    topSplitter->setCollapsible(1, false);
+    // The main splitter holds the left and the right column, and between
+    // them the preview panel in the single-window layout. applyLayoutMode()
+    // arranges it.
+    m_leftSplitter = new QSplitter(Qt::Vertical, this);
+    m_leftSplitter->addWidget(m_folderPanel);
+    m_leftSplitter->addWidget(leftContainer);
+    m_leftSplitter->setStretchFactor(0, 1);
+    m_leftSplitter->setStretchFactor(1, 1);
+    m_rightSplitter = new QSplitter(Qt::Vertical, this);
+    m_rightSplitter->addWidget(rightContainer);
+    m_mainSplitter = new QSplitter(Qt::Horizontal, this);
+    m_mainSplitter->addWidget(m_leftSplitter);
+    m_catalogPanel = new CatalogPanel(this);
+    m_rightColumn = new QStackedWidget(this);
+    m_rightColumn->addWidget(m_rightSplitter);
+    m_rightColumn->addWidget(m_catalogPanel);
+    m_mainSplitter->addWidget(m_rightColumn);
+    const auto updateItems = [this](const QString &key) {
+        for (int row = 0; row < m_fileList->count(); ++row) {
+            if (m_fileList->item(row)->data(kItemLibraryKeyRole).toString() == key) {
+                applyCatalogRecord(m_fileList->item(row));
+            }
+        }
+        scheduleCatalogFlush();
+    };
+    connect(m_catalogPanel, &CatalogPanel::ratingChanged, this,
+            [this, updateItems](const QStringList &keys, int rating) {
+                for (const QString &key : keys) {
+                    m_catalog.setRating(key, rating);
+                    updateItems(key);
+                }
+            });
+    connect(m_catalogPanel, &CatalogPanel::labelChanged, this,
+            [this, updateItems](const QStringList &keys, const QString &label) {
+                for (const QString &key : keys) {
+                    m_catalog.setLabel(key, label);
+                    updateItems(key);
+                }
+            });
+    // A keyword is added to, or taken from, every selected image; the other
+    // keywords of each image stay as they are.
+    const auto changeKeywords = [this, updateItems](const QStringList &keys,
+                                                    const QStringList &keywords, bool add) {
+        for (const QString &key : keys) {
+            const ImageCatalog::Record *record = m_catalog.find(key);
+            if (!record) {
+                continue;
+            }
+            QStringList current = record->keywords;
+            for (const QString &keyword : keywords) {
+                if (add && !current.contains(keyword, Qt::CaseInsensitive)) {
+                    current.append(keyword);
+                } else if (!add) {
+                    current.removeAll(keyword);
+                }
+            }
+            m_catalog.setKeywords(key, current);
+            updateItems(key);
+        }
+        refreshCatalogChoices();
+        updateCatalogPanel();
+    };
+    connect(m_catalogPanel, &CatalogPanel::keywordsAdded, this,
+            [changeKeywords](const QStringList &keys, const QStringList &keywords) {
+                changeKeywords(keys, keywords, true);
+            });
+    connect(m_catalogPanel, &CatalogPanel::keywordsRemoved, this,
+            [changeKeywords](const QStringList &keys, const QStringList &keywords) {
+                changeKeywords(keys, keywords, false);
+            });
+    connect(m_catalogPanel, &CatalogPanel::searchRequested, this, [this](const QString &query) {
+        const QSignalBlocker blocker(m_searchEdit);
+        m_searchEdit->setText(query);
+        if (!query.isEmpty()) {
+            runSearch(query);
+        } else if (m_searchActive) {
+            endSearch();
+        }
+    });
 
     QVBoxLayout *mainLayout = new QVBoxLayout;
-    mainLayout->addWidget(topSplitter, 1);
-    mainLayout->addWidget(m_statusLabel);
+    mainLayout->addWidget(m_mainSplitter, 1);
+    // Status line, with a bar that shows how far the image list is filled.
+    m_listProgress = new QProgressBar(this);
+    m_listProgress->setTextVisible(false);
+    m_listProgress->hide();
+    QHBoxLayout *statusLayout = new QHBoxLayout;
+    statusLayout->addWidget(m_statusLabel, 3);
+    statusLayout->addWidget(m_listProgress, 1);
+    mainLayout->addLayout(statusLayout);
     central->setLayout(mainLayout);
 
     connect(addFilesButton, &QPushButton::clicked, this, &MainWindow::onAddFiles);
@@ -1023,7 +1626,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_showPreviewButton, &QPushButton::clicked, this, &MainWindow::showPreviewWindow);
     connect(m_previewButton, &QPushButton::clicked, this, &MainWindow::onUpdatePreview);
     connect(m_exportPreviewButton, &QPushButton::clicked, this, &MainWindow::onExportPreview);
-    connect(showExposureToolsButton, &QPushButton::clicked, this, [this]() {
+    connect(m_showExposureToolsButton, &QPushButton::clicked, this, [this]() {
         onShowExposureToolsToggled(true);
         m_showExposureToolsCheckBox->setChecked(true);
     });
@@ -1042,10 +1645,68 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_exposureToolsWindow->meterVisibleAreaCheckBox(), &QCheckBox::toggled,
             this, [this](bool) { pushExposureToolsFromCache(); });
     connect(m_fileList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row >= 0 && m_browseRow >= 0 && row != m_browseRow) {
+            m_browseStep = row > m_browseRow ? 1 : -1;
+        }
+        m_browseRow = row;
+        m_prefetchTimer->stop();
+        // The controls still hold the settings of the image that is left.
+        storeDevelopedPreview();
+        updateCatalogPanel();
         m_whiteBalancePickerButton->setChecked(false);
         updateImageControls();
+        if (isLockedItem(m_fileList->item(row))) {
+            // A picture is shown as it is; there is nothing to develop.
+            const QString path = listItemPath(m_fileList->item(row));
+            if (m_centerView == CenterView::Preview) {
+                QImageReader reader(path);
+                reader.setAutoTransform(true);
+                const QSize size = reader.size();
+                if (size.isValid() && std::max(size.width(), size.height()) > kLockedPreviewSize) {
+                    reader.setScaledSize(
+                        size.scaled(kLockedPreviewSize, kLockedPreviewSize, Qt::KeepAspectRatio));
+                }
+                const QImage image = reader.read();
+                if (!image.isNull()) {
+                    if (!m_scene) {
+                        m_previewLabel->setMinimumSize(1, 1);
+                        m_previewLabel->resize(m_previewScrollArea->maximumViewportSize());
+                    }
+                    m_previewLabel->setPlaceholder(image, tr("Not a raw file: view only"));
+                }
+            }
+            showStatus(tr("%1 is not a raw file and can only be looked at.")
+                           .arg(QFileInfo(path).fileName()));
+            updateControls(m_busy);
+            return;
+        }
+        if (isMissingItem(m_fileList->item(row))) {
+            // Only its stored preview can be shown.
+            PreviewLibrary::Entry entry;
+            if (m_centerView == CenterView::Preview
+                && m_library.loadByKey(m_fileList->item(row)->data(kItemLibraryKeyRole).toString(),
+                                       entry)) {
+                if (!m_scene) {
+                    m_previewLabel->setMinimumSize(1, 1);
+                    m_previewLabel->resize(m_previewScrollArea->maximumViewportSize());
+                }
+                m_previewLabel->setPlaceholder(entry.preview, tr("Original file missing"));
+            }
+            showStatus(tr("%1 is no longer in its folder; only its library preview is left.")
+                           .arg(QFileInfo(listItemPath(m_fileList->item(row))).fileName()));
+            updateControls(m_busy);
+            return;
+        }
         if (row >= 0) {
-            const QListWidgetItem *item = m_fileList->item(row);
+            QListWidgetItem *item = m_fileList->item(row);
+            if (m_catalogView && item && !item->data(kItemPreviewRotationRole).isValid()) {
+                // Selected before its tile was loaded: how the photo is turned
+                // is needed now.
+                PreviewLibrary::Entry entry;
+                if (m_library.isOpen() && m_library.load(listItemPath(item), entry)) {
+                    item->setData(kItemPreviewRotationRole, entry.rotation);
+                }
+            }
             const int metadataRotation = item ? item->data(kItemPreviewRotationRole).toInt() : 0;
             const int rotationIndex = m_previewRotationCombo->findData(metadataRotation);
             const QSignalBlocker blocker(m_previewRotationCombo);
@@ -1053,8 +1714,36 @@ MainWindow::MainWindow(QWidget *parent)
             
             // Load per-image settings for the selected file
             loadImageSettingsForCurrentFile();
+            // An open properties window follows the selection.
+            if (m_propertiesWindow && m_propertiesWindow->isVisible()) {
+                m_propertiesWindow->showFile(listItemPath(item));
+            }
             
-            queueAutoPreview();
+            // Browsing the tiles does not develop every image passed; the
+            // preview is rendered when it is shown.
+            if (m_centerView == CenterView::Preview) {
+                showLibraryPlaceholder(listItemPath(item));
+                if (m_compareMode == CompareMode::JpegSideBySide
+                    || m_compareMode == CompareMode::JpegSplit) {
+                    requestReferenceJpeg(listItemPath(item),
+                                         m_previewRotationCombo->currentData().toInt());
+                }
+                // A scene that is at hand, kept from before or developed in
+                // advance, is shown without the pause that collects changes.
+                bool atHand = false;
+                if (!m_busy && !m_rendering && m_autoPreviewCheckBox->isChecked()
+                    && m_processorMutex.tryLock()) {
+                    atHand = m_processor.hasFinishedScene(listItemPath(item), currentSettings());
+                    m_processorMutex.unlock();
+                }
+                if (atHand) {
+                    markPresetModified();
+                    m_autoPreviewTimer->stop();
+                    onUpdatePreview();
+                } else {
+                    queueAutoPreview();
+                }
+            }
             updateControls(false);
         }
     });
@@ -1130,6 +1819,34 @@ MainWindow::MainWindow(QWidget *parent)
             this, [refreshExposureToolsIfVisible](int) { refreshExposureToolsIfVisible(); });
     connect(m_previewScrollArea->verticalScrollBar(), &QScrollBar::valueChanged,
             this, [refreshExposureToolsIfVisible](int) { refreshExposureToolsIfVisible(); });
+    // The split line is placed relative to the visible area, so scrolling
+    // repaints the whole view. The original view follows the edited one.
+    const auto onPreviewScrolled = [this](int) {
+        if (m_previewLabel->splitCompare()) {
+            m_previewLabel->update();
+        }
+        syncOriginalScrollPosition();
+    };
+    connect(m_previewScrollArea->horizontalScrollBar(), &QScrollBar::valueChanged,
+            this, onPreviewScrolled);
+    connect(m_previewScrollArea->verticalScrollBar(), &QScrollBar::valueChanged,
+            this, onPreviewScrolled);
+    connect(m_originalScrollArea->horizontalScrollBar(), &QScrollBar::valueChanged,
+            this, [this](int value) {
+                if (!m_syncingScroll) {
+                    m_previewScrollArea->horizontalScrollBar()->setValue(value);
+                }
+            });
+    connect(m_originalScrollArea->verticalScrollBar(), &QScrollBar::valueChanged,
+            this, [this](int value) {
+                if (!m_syncingScroll) {
+                    m_previewScrollArea->verticalScrollBar()->setValue(value);
+                }
+            });
+    connect(m_compareCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+                setCompareMode(static_cast<CompareMode>(m_compareCombo->itemData(index).toInt()));
+            });
     connect(m_whiteBalancePickerButton,
             &QPushButton::toggled,
             this,
@@ -1146,20 +1863,27 @@ MainWindow::MainWindow(QWidget *parent)
             m_previewLabel->setCursor(Qt::CrossCursor);
             showStatus(tr("Click on a dead pixel in the preview."));
         } else {
-            m_previewLabel->setCursor(Qt::OpenHandCursor);
+            m_previewLabel->setCursor(idlePreviewCursor());
         }
     });
     connect(m_learnDefectsButton, &QPushButton::clicked, this, [this]() {
         QStringList paths;
         for (int i = 0; i < m_fileList->count(); ++i) {
-            paths << listItemPath(m_fileList->item(i));
+            if (!isPassiveItem(m_fileList->item(i))) {
+                paths << listItemPath(m_fileList->item(i));
+            }
         }
         m_busy = true;
         updateControls(true);
         showStatus(tr("Looking for dead pixels in %1 file(s)...").arg(paths.size()));
+        cancelPrefetch();
         QCoreApplication::processEvents();
         QString message;
-        const bool changed = m_processor.learnSensorDefects(paths, message);
+        bool changed = false;
+        {
+            const QMutexLocker processorLocker(&m_processorMutex);
+            changed = m_processor.learnSensorDefects(paths, message);
+        }
         m_busy = false;
         updateControls(false);
         if (changed && hasCurrentPreview()) {
@@ -1173,7 +1897,11 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
         const QString path = listItemPath(current);
-        const int count = m_processor.sensorDefectCount(path);
+        int count = 0;
+        {
+            const QMutexLocker processorLocker(&m_processorMutex);
+            count = m_processor.sensorDefectCount(path);
+        }
         if (QMessageBox::question(this, tr("Clear dead pixel map"),
                                   tr("Remove the saved map of %1 dead pixel(s) for this camera? "
                                      "This cannot be undone.").arg(count))
@@ -1181,7 +1909,11 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
         QString message;
-        const bool cleared = m_processor.clearSensorDefects(path, message);
+        bool cleared = false;
+        {
+            const QMutexLocker processorLocker(&m_processorMutex);
+            cleared = m_processor.clearSensorDefects(path, message);
+        }
         if (cleared && hasCurrentPreview()) {
             onUpdatePreview();
         }
@@ -1283,22 +2015,6 @@ MainWindow::MainWindow(QWidget *parent)
     }
     updateControls(false);
 
-    const QByteArray previewGeometry =
-        appSettings().value(QStringLiteral("windows/previewGeometry")).toByteArray();
-    if (!previewGeometry.isEmpty()) {
-        m_previewWindow->restoreGeometry(previewGeometry);
-    }
-    m_previewWindow->show();
-
-    // Exposure tools window: restore geometry and the "meter visible area
-    // only" preference. The toggle checkbox drives whether the window is
-    // shown, so we honor that state and only show the window when the user
-    // had it open last session.
-    const QByteArray exposureGeometry =
-        appSettings().value(QStringLiteral("windows/exposureToolsGeometry")).toByteArray();
-    if (!exposureGeometry.isEmpty()) {
-        m_exposureToolsWindow->restoreGeometry(exposureGeometry);
-    }
     const bool meterVisibleOnly = appSettings().value(
         QStringLiteral("exposureTools/meterVisibleAreaOnly"), false).toBool();
     {
@@ -1306,19 +2022,597 @@ MainWindow::MainWindow(QWidget *parent)
             m_exposureToolsWindow->meterVisibleAreaCheckBox());
         m_exposureToolsWindow->meterVisibleAreaCheckBox()->setChecked(meterVisibleOnly);
     }
+    // The toggle checkbox drives whether the exposure tools are shown;
+    // applyLayoutMode() honors it. They are populated the first time a
+    // preview is rendered (via updatePreviewDisplay).
     const bool exposureToolsVisible = appSettings().value(
         QStringLiteral("exposureTools/visible"), false).toBool();
     {
         const QSignalBlocker blocker(m_showExposureToolsCheckBox);
         m_showExposureToolsCheckBox->setChecked(exposureToolsVisible);
     }
-    if (exposureToolsVisible) {
-        // The exposure tools will be populated automatically the first time
-        // a preview is rendered (via updatePreviewDisplay), so we only need
-        // to show the window here.
-        m_exposureToolsWindow->show();
-    }
     m_exposureToolsWindow->installEventFilter(this);
+
+    m_leftPanelVisible = appSettings().value(QStringLiteral("ui/leftPanelVisible"), true).toBool();
+    m_rightPanelVisible = appSettings().value(QStringLiteral("ui/rightPanelVisible"), true).toBool();
+    createViewMenu();
+    const bool classicLayout = appSettings().value(QStringLiteral("ui/layoutMode")).toString()
+        == QLatin1String("classic");
+    applyLayoutMode(classicLayout ? LayoutMode::Classic : LayoutMode::Unified);
+    {
+        const int tileSize = appSettings().value(QStringLiteral("ui/gridTileSize"), 180).toInt();
+        const int tileIndex = std::max(0, m_tileSizeCombo->findData(tileSize));
+        const QSignalBlocker blocker(m_tileSizeCombo);
+        m_tileSizeCombo->setCurrentIndex(tileIndex);
+        setGridTileSize(m_tileSizeCombo->itemData(tileIndex).toInt());
+    }
+    setCenterView(appSettings().value(QStringLiteral("ui/centerView")).toString()
+                          == QLatin1String("grid")
+                      ? CenterView::Grid
+                      : CenterView::Preview);
+    setCompareMode(static_cast<CompareMode>(std::clamp(
+        appSettings().value(QStringLiteral("ui/compareMode"), 0).toInt(),
+        static_cast<int>(CompareMode::Off), static_cast<int>(CompareMode::JpegSplit))));
+
+    // Once the window is up: open the library, then the folder used last.
+    QTimer::singleShot(0, this, &MainWindow::startSession);
+}
+
+void MainWindow::createViewMenu()
+{
+    QMenu *viewMenu = menuBar()->addMenu(tr("&View"));
+
+    QActionGroup *layoutGroup = new QActionGroup(this);
+    m_unifiedLayoutAction = viewMenu->addAction(tr("Single Window"));
+    m_unifiedLayoutAction->setCheckable(true);
+    m_unifiedLayoutAction->setToolTip(
+        tr("Folders and images, preview, and settings in one window."));
+    layoutGroup->addAction(m_unifiedLayoutAction);
+    m_classicLayoutAction = viewMenu->addAction(tr("Separate Windows"));
+    m_classicLayoutAction->setCheckable(true);
+    m_classicLayoutAction->setToolTip(
+        tr("Preview and exposure tools in windows of their own."));
+    layoutGroup->addAction(m_classicLayoutAction);
+    connect(m_unifiedLayoutAction, &QAction::triggered, this,
+            [this]() { applyLayoutMode(LayoutMode::Unified); });
+    connect(m_classicLayoutAction, &QAction::triggered, this,
+            [this]() { applyLayoutMode(LayoutMode::Classic); });
+
+    viewMenu->addSeparator();
+    QMenu *compareMenu = viewMenu->addMenu(tr("Compare"));
+    QActionGroup *compareGroup = new QActionGroup(this);
+    const auto addCompareAction = [&](const QString &text, CompareMode mode) {
+        QAction *action = compareMenu->addAction(text);
+        action->setCheckable(true);
+        compareGroup->addAction(action);
+        connect(action, &QAction::triggered, this, [this, mode]() { setCompareMode(mode); });
+        return action;
+    };
+    // In the order of CompareMode.
+    m_compareActions = {
+        addCompareAction(tr("Off"), CompareMode::Off),
+        addCompareAction(tr("Side by Side"), CompareMode::SideBySide),
+        addCompareAction(tr("Split Line"), CompareMode::Split),
+        addCompareAction(tr("Camera JPEG, Side by Side"), CompareMode::JpegSideBySide),
+        addCompareAction(tr("Camera JPEG, Split Line"), CompareMode::JpegSplit)};
+
+    m_leftPanelAction = viewMenu->addAction(tr("Folders and Image List"));
+    m_leftPanelAction->setCheckable(true);
+    m_leftPanelAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Left));
+    m_rightPanelAction = viewMenu->addAction(tr("Exposure Tools and Settings"));
+    m_rightPanelAction->setCheckable(true);
+    m_rightPanelAction->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_Right));
+    connect(m_leftPanelAction, &QAction::triggered, this,
+            [this](bool visible) { setSidePanelsVisible(visible, m_rightPanelVisible); });
+    connect(m_rightPanelAction, &QAction::triggered, this,
+            [this](bool visible) { setSidePanelsVisible(m_leftPanelVisible, visible); });
+
+    viewMenu->addSeparator();
+    QActionGroup *centerGroup = new QActionGroup(this);
+    m_previewViewAction = viewMenu->addAction(tr("Preview"));
+    m_previewViewAction->setCheckable(true);
+    m_previewViewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_1));
+    centerGroup->addAction(m_previewViewAction);
+    m_gridViewAction = viewMenu->addAction(tr("Image Grid"));
+    m_gridViewAction->setCheckable(true);
+    m_gridViewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
+    centerGroup->addAction(m_gridViewAction);
+    connect(m_previewViewAction, &QAction::triggered, this,
+            [this]() { setCenterView(CenterView::Preview); });
+    connect(m_gridViewAction, &QAction::triggered, this,
+            [this]() { setCenterView(CenterView::Grid); });
+
+    viewMenu->addSeparator();
+    QAction *refreshAction = viewMenu->addAction(tr("Refresh Image List"));
+    refreshAction->setShortcut(QKeySequence::Refresh);
+    refreshAction->setToolTip(tr("Reads the folder of the image list again."));
+    connect(refreshAction, &QAction::triggered, this, [this]() {
+        if (m_catalogView) {
+            showCatalog();
+        } else if (m_searchActive) {
+            runSearch(m_searchQuery);
+        } else if (!m_listFolder.isEmpty() && !m_busy) {
+            loadFolder(m_listFolder);
+        }
+    });
+
+    viewMenu->addSeparator();
+    QAction *exposureToolsAction = viewMenu->addAction(tr("Exposure Tools"));
+    exposureToolsAction->setCheckable(true);
+    exposureToolsAction->setChecked(m_showExposureToolsCheckBox->isChecked());
+    connect(exposureToolsAction, &QAction::toggled,
+            m_showExposureToolsCheckBox, &QCheckBox::setChecked);
+    connect(m_showExposureToolsCheckBox, &QCheckBox::toggled,
+            exposureToolsAction, &QAction::setChecked);
+
+    m_libraryMenu = menuBar()->addMenu(tr("&Library"));
+    rebuildLibraryMenu();
+
+    QMenu *toolsMenu = menuBar()->addMenu(tr("&Tools"));
+    m_installRawTherapeeProfileAction = toolsMenu->addAction(tr("Install RawTherapee Profile..."));
+    connect(m_installRawTherapeeProfileAction, &QAction::triggered,
+            this, &MainWindow::installRawTherapeeProfile);
+    const QAction *locateAction = toolsMenu->addAction(tr("Locate RawTherapee..."));
+    connect(locateAction, &QAction::triggered, this, &MainWindow::locateRawTherapee);
+    // RawTherapee may have been installed or removed since the last look.
+    connect(toolsMenu, &QMenu::aboutToShow, this, &MainWindow::refreshRawTherapeeAvailability);
+    refreshRawTherapeeAvailability();
+
+    QMenu *helpMenu = menuBar()->addMenu(tr("&Help"));
+    QAction *manualAction = helpMenu->addAction(tr("Manual"));
+    manualAction->setShortcut(QKeySequence::HelpContents);
+    connect(manualAction, &QAction::triggered, this, [this]() {
+        if (!m_manualWindow) {
+            m_manualWindow = new ManualWindow(this);
+        }
+        m_manualWindow->show();
+        m_manualWindow->raise();
+        m_manualWindow->activateWindow();
+    });
+}
+
+void MainWindow::applyLayoutMode(LayoutMode mode)
+{
+    if (m_layoutApplied) {
+        if (mode == m_layoutMode) {
+            return;
+        }
+        saveLayoutState();
+    }
+    m_layoutMode = mode;
+    m_layoutApplied = true;
+    const bool unified = mode == LayoutMode::Unified;
+    const bool scopesWanted = m_showExposureToolsCheckBox->isChecked();
+    QSettings settings = appSettings();
+
+    if (unified) {
+        m_previewWindow->hide();
+        m_mainSplitter->insertWidget(1, m_previewPanel);
+        m_previewPanel->show();
+        // Adding the exposure tools to the splitter turns them from a window
+        // into a panel above the settings.
+        m_rightSplitter->insertWidget(0, m_exposureToolsWindow);
+        m_exposureToolsWindow->setMinimumSize(0, 160);
+        m_exposureToolsWindow->setVisible(scopesWanted);
+    } else {
+        m_exposureToolsWindow->setParent(this, Qt::Window);
+        m_exposureToolsWindow->setMinimumSize(420, 360);
+        const QByteArray exposureGeometry =
+            settings.value(QStringLiteral("windows/exposureToolsGeometry")).toByteArray();
+        if (!exposureGeometry.isEmpty()) {
+            m_exposureToolsWindow->restoreGeometry(exposureGeometry);
+        } else {
+            m_exposureToolsWindow->resize(620, 460);
+        }
+        m_previewWindow->layout()->addWidget(m_previewPanel);
+        m_previewPanel->show();
+        const QByteArray previewGeometry =
+            settings.value(QStringLiteral("windows/previewGeometry")).toByteArray();
+        if (!previewGeometry.isEmpty()) {
+            m_previewWindow->restoreGeometry(previewGeometry);
+        }
+    }
+    // One row of buttons in the wide classic column, two per row in the
+    // narrow column of the single-window layout.
+    const auto arrangeButtons = [unified](QGridLayout *grid, const QList<QWidget *> &widgets) {
+        for (QWidget *widget : widgets) {
+            grid->removeWidget(widget);
+        }
+        const int columns = unified ? 2 : static_cast<int>(widgets.size());
+        for (int i = 0; i < widgets.size(); ++i) {
+            grid->addWidget(widgets.at(i), i / columns, i % columns);
+        }
+        // Classic: the buttons keep their size and the rest of the row stays empty.
+        // Every column a previous arrangement may have used is set again.
+        constexpr int kMaximumColumns = 8;
+        for (int column = 0; column < kMaximumColumns; ++column) {
+            grid->setColumnStretch(column, unified ? (column < 2 ? 1 : 0)
+                                                   : (column == widgets.size() ? 1 : 0));
+        }
+    };
+    // The folder tree fills the list in the single-window layout, so the
+    // button for adding files is left out there. Drag and drop still adds files.
+    m_fileButtonsLayout->removeWidget(m_fileButtons.first());
+    m_fileButtons.first()->setVisible(!unified);
+    arrangeButtons(m_fileButtonsLayout, unified ? m_fileButtons.mid(1) : m_fileButtons);
+    arrangeButtons(m_convertButtonsLayout, m_convertButtons);
+    m_folderPanel->setVisible(unified);
+    m_showPreviewButton->setVisible(!unified);
+    m_showExposureToolsButton->setVisible(!unified);
+    m_showExposureToolsCheckBox->setText(
+        unified ? tr("Exposure tools") : tr("Exposure tools window"));
+    m_showExposureToolsCheckBox->setToolTip(
+        unified ? tr("Show or hide the exposure tools (Histogram, RGB/Luma Waveform) "
+                     "above the settings.")
+                : tr("Show or hide the floating Exposure Tools window (Histogram, "
+                     "RGB/Luma Waveform)."));
+
+    const QByteArray geometry = settings.value(
+        unified ? QStringLiteral("windows/unifiedGeometry")
+                : QStringLiteral("windows/classicGeometry")).toByteArray();
+    if (!geometry.isEmpty()) {
+        restoreGeometry(geometry);
+    } else {
+        if (isMaximized() || isFullScreen()) {
+            showNormal();
+        }
+        if (unified) {
+            // Most of the screen, since the preview shares the window.
+            const QScreen *windowScreen = screen() ? screen() : QGuiApplication::primaryScreen();
+            const QRect available = windowScreen->availableGeometry();
+            const QSize size(available.width() * 9 / 10, available.height() * 9 / 10);
+            resize(size);
+            move(available.center() - QPoint(size.width() / 2, size.height() / 2));
+        } else {
+            resize(900, 760);
+        }
+    }
+
+    for (int i = 0; i < m_mainSplitter->count(); ++i) {
+        m_mainSplitter->setCollapsible(i, false);
+    }
+    const int leftIndex = m_mainSplitter->indexOf(m_leftSplitter);
+    const int rightIndex = m_mainSplitter->indexOf(m_rightColumn);
+    if (unified) {
+        m_mainSplitter->setStretchFactor(leftIndex, 0);
+        m_mainSplitter->setStretchFactor(m_mainSplitter->indexOf(m_previewPanel), 1);
+        m_mainSplitter->setStretchFactor(rightIndex, 0);
+        const int total = std::max(width(), 1200);
+        m_mainSplitter->setSizes({total * 16 / 100, total * 54 / 100, total * 30 / 100});
+        m_rightSplitter->setStretchFactor(0, 0);
+        m_rightSplitter->setStretchFactor(1, 1);
+        m_rightSplitter->setSizes({260, 740});
+        m_leftSplitter->setSizes({450, 550});
+        m_mainSplitter->restoreState(
+            settings.value(QStringLiteral("ui/unifiedSplitter")).toByteArray());
+        m_leftSplitter->restoreState(
+            settings.value(QStringLiteral("ui/unifiedLeftSplitter")).toByteArray());
+        m_rightSplitter->restoreState(
+            settings.value(QStringLiteral("ui/unifiedRightSplitter")).toByteArray());
+    } else {
+        // The RAF list gets more of the extra width than the controls.
+        m_mainSplitter->setStretchFactor(leftIndex, 2);
+        m_mainSplitter->setStretchFactor(rightIndex, 1);
+        m_mainSplitter->setSizes({460, 460});
+        m_previewWindow->show();
+        if (scopesWanted) {
+            m_exposureToolsWindow->show();
+        }
+    }
+
+    m_unifiedLayoutAction->setChecked(unified);
+    m_classicLayoutAction->setChecked(!unified);
+    setSidePanelsVisible(m_leftPanelVisible, m_rightPanelVisible);
+    settings.setValue(QStringLiteral("ui/layoutMode"),
+                      unified ? QStringLiteral("unified") : QStringLiteral("classic"));
+    // The scopes follow the preview once they are visible in their new place.
+    if (scopesWanted) {
+        pushExposureToolsFromCache();
+    }
+}
+
+void MainWindow::saveLayoutState()
+{
+    QSettings settings = appSettings();
+    if (m_layoutMode == LayoutMode::Unified) {
+        settings.setValue(QStringLiteral("windows/unifiedGeometry"), saveGeometry());
+        // With a column put away its width would be saved as nothing.
+        if (m_leftPanelVisible && m_rightPanelVisible) {
+            settings.setValue(QStringLiteral("ui/unifiedSplitter"), m_mainSplitter->saveState());
+        }
+        settings.setValue(QStringLiteral("ui/unifiedLeftSplitter"), m_leftSplitter->saveState());
+        settings.setValue(QStringLiteral("ui/unifiedRightSplitter"), m_rightSplitter->saveState());
+    } else {
+        settings.setValue(QStringLiteral("windows/classicGeometry"), saveGeometry());
+        settings.setValue(QStringLiteral("windows/previewGeometry"),
+                          m_previewWindow->saveGeometry());
+        settings.setValue(QStringLiteral("windows/exposureToolsGeometry"),
+                          m_exposureToolsWindow->saveGeometry());
+    }
+}
+
+void MainWindow::setCompareMode(CompareMode mode)
+{
+    m_compareMode = mode;
+    m_splitDragging = false;
+    const bool sideBySide =
+        mode == CompareMode::SideBySide || mode == CompareMode::JpegSideBySide;
+    const bool split = mode == CompareMode::Split || mode == CompareMode::JpegSplit;
+    m_originalPane->setVisible(sideBySide);
+    m_editedPaneLabel->setVisible(sideBySide);
+    m_previewLabel->setSplitCompare(split, superccd::EditParams());
+    updateCompareReference();
+    if (m_scene) {
+        m_previewLabel->setCursor(idlePreviewCursor());
+    }
+    {
+        const QSignalBlocker blocker(m_compareCombo);
+        m_compareCombo->setCurrentIndex(m_compareCombo->findData(static_cast<int>(mode)));
+    }
+    for (int i = 0; i < m_compareActions.size(); ++i) {
+        m_compareActions.at(i)->setChecked(i == static_cast<int>(mode));
+    }
+    appSettings().setValue(QStringLiteral("ui/compareMode"), static_cast<int>(mode));
+    if (sideBySide) {
+        // The scroll ranges of the original view are only known once it is laid out.
+        QTimer::singleShot(0, this, &MainWindow::syncOriginalScrollPosition);
+    }
+}
+
+void MainWindow::setCenterView(CenterView view)
+{
+    m_centerView = view;
+    const bool grid = view == CenterView::Grid;
+    m_centerStack->setCurrentIndex(grid ? 1 : 0);
+    m_previewViewButton->setChecked(!grid);
+    m_gridViewButton->setChecked(grid);
+    // Beside the grid the catalog data of the image is edited, beside the
+    // preview its develop settings.
+    m_rightColumn->setCurrentWidget(grid ? static_cast<QWidget *>(m_catalogPanel)
+                                         : static_cast<QWidget *>(m_rightSplitter));
+    updateCatalogPanel();
+    m_compareControls->setVisible(!grid);
+    m_zoomControls->setVisible(!grid);
+    m_gridControls->setVisible(grid);
+    m_previewViewAction->setChecked(!grid);
+    m_gridViewAction->setChecked(grid);
+    appSettings().setValue(QStringLiteral("ui/centerView"),
+                           grid ? QStringLiteral("grid") : QStringLiteral("preview"));
+    if (grid) {
+        m_gridView->scrollTo(m_gridView->currentIndex());
+        m_gridView->setFocus();
+        if (m_catalogView && m_tileWindowTimer) {
+            m_tileWindowTimer->start();
+        }
+    } else if (isPassiveItem(m_fileList->currentItem())) {
+        // Shows what there is to see of a file that is not developed.
+        emit m_fileList->currentRowChanged(m_fileList->currentRow());
+    } else if (m_fileList->currentItem() && !hasCurrentPreview()) {
+        // The image selected among the tiles has not been developed yet.
+        showLibraryPlaceholder(listItemPath(m_fileList->currentItem()));
+        queueAutoPreview();
+    }
+}
+
+void MainWindow::fitPreviewToView()
+{
+    if (!m_scene || m_scene->width <= 0 || m_scene->height <= 0) {
+        return;
+    }
+    // The whole viewport, as it is without scroll bars.
+    const QSize available = m_previewScrollArea->maximumViewportSize();
+    const double fit = std::min(static_cast<double>(available.width()) / m_scene->width,
+                                static_cast<double>(available.height()) / m_scene->height);
+    m_previewZoomSlider->setValue(std::clamp(static_cast<int>(std::floor(fit * 100.0)),
+                                             m_previewZoomSlider->minimum(),
+                                             m_previewZoomSlider->maximum()));
+}
+
+void MainWindow::setSidePanelsVisible(bool left, bool right)
+{
+    m_leftPanelVisible = left;
+    m_rightPanelVisible = right;
+    // Only the single-window layout has the preview between two columns.
+    const bool unified = m_layoutMode == LayoutMode::Unified;
+    m_leftSplitter->setVisible(!unified || left);
+    m_rightColumn->setVisible(!unified || right);
+    m_leftPanelButton->setVisible(unified);
+    m_rightPanelButton->setVisible(unified);
+    m_leftPanelButton->setChecked(left);
+    m_rightPanelButton->setChecked(right);
+    m_leftPanelAction->setChecked(left);
+    m_rightPanelAction->setChecked(right);
+    m_leftPanelAction->setEnabled(unified);
+    m_rightPanelAction->setEnabled(unified);
+    appSettings().setValue(QStringLiteral("ui/leftPanelVisible"), left);
+    appSettings().setValue(QStringLiteral("ui/rightPanelVisible"), right);
+}
+
+void MainWindow::setGridTileSize(int size)
+{
+    m_tileDelegate->setTileSize(size);
+    // The view lays its tiles out again for the new size.
+    m_gridView->setGridSize(QSize());
+    m_gridView->doItemsLayout();
+    m_gridView->scrollTo(m_gridView->currentIndex());
+    appSettings().setValue(QStringLiteral("ui/gridTileSize"), size);
+}
+
+void MainWindow::updateCompareReference()
+{
+    const bool wantsJpeg = m_compareMode == CompareMode::JpegSideBySide
+        || m_compareMode == CompareMode::JpegSplit;
+    QImage reference;
+    QString label = tr("Original");
+    if (wantsJpeg && m_scene && !m_scenePath.isEmpty()) {
+        const int rotation = m_previewRotationCombo->currentData().toInt();
+        if (m_referenceJpegRaw != m_scenePath || rotation != m_referenceJpegRotation) {
+            // What the canvases show stays until the JPEG is loaded, which
+            // calls this function again.
+            requestReferenceJpeg(m_scenePath, rotation);
+            return;
+        }
+        reference = m_referenceJpeg;
+        if (!reference.isNull()) {
+            label = m_referenceJpegEmbedded ? tr("Embedded JPEG") : tr("Camera JPEG");
+        }
+    } else if (!wantsJpeg) {
+        m_referenceJpeg = QImage();
+        m_referenceJpegRaw.clear();
+    }
+    m_originalPaneLabel->setText(label);
+    m_previewLabel->setReferenceImage(reference, label, false);
+    m_originalCanvas->setReferenceImage(reference, label, true);
+}
+
+void MainWindow::requestReferenceJpeg(const QString &rawPath, int rotation)
+{
+    if (rawPath == m_referenceJpegRaw && rotation == m_referenceJpegRotation) {
+        return;
+    }
+    if (m_referenceLoading) {
+        if (rawPath != m_referenceLoadingRaw || rotation != m_referenceLoadingRotation) {
+            m_referencePendingRaw = rawPath;
+            m_referencePendingRotation = rotation;
+        } else {
+            m_referencePendingRaw.clear();
+        }
+        return;
+    }
+    m_referenceLoading = true;
+    m_referenceLoadingRaw = rawPath;
+    m_referenceLoadingRotation = rotation;
+    m_referencePendingRaw.clear();
+    QThread *thread = QThread::create([this, rawPath, rotation]() {
+        // The camera JPEG has the name of the raw file: DSCF1234.RAF, DSCF1234.JPG.
+        // Without one, the small preview JPEG inside the raw file is used.
+        const QFileInfo rawInfo(rawPath);
+        const QFileInfoList candidates = rawInfo.dir().entryInfoList(
+            {rawInfo.completeBaseName() + QStringLiteral(".jpg"),
+             rawInfo.completeBaseName() + QStringLiteral(".jpeg")},
+            QDir::Files | QDir::Readable);
+        const bool embedded = candidates.isEmpty();
+        // Loaded as stored and turned like the preview, which keeps both in
+        // step when the rotation is changed by hand.
+        QImage loaded;
+        if (embedded) {
+            SuperCCDProcessor::extractEmbeddedThumbnail(rawPath, loaded);
+        } else {
+            QImageReader reader(candidates.first().absoluteFilePath());
+            reader.setAutoTransform(false);
+            loaded = reader.read();
+        }
+        const QImage image = rotatedThumbnail(loaded, rotation);
+        QMetaObject::invokeMethod(
+            this,
+            [this, rawPath, rotation, image, embedded]() {
+                onReferenceJpegLoaded(rawPath, rotation, image, embedded);
+            },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->setStackSize(kRenderThreadStackBytes);
+    m_referenceThread = thread;
+    thread->start();
+}
+
+void MainWindow::onReferenceJpegLoaded(const QString &rawPath, int rotation, const QImage &image,
+                                       bool embedded)
+{
+    m_referenceLoading = false;
+    m_referenceJpeg = image;
+    m_referenceJpegRaw = rawPath;
+    m_referenceJpegRotation = rotation;
+    m_referenceJpegEmbedded = embedded;
+    if (!m_referencePendingRaw.isEmpty()) {
+        const QString pendingRaw = m_referencePendingRaw;
+        requestReferenceJpeg(pendingRaw, m_referencePendingRotation);
+    }
+    if (rawPath != m_scenePath || !m_scene) {
+        return;
+    }
+    const QString fileName = QFileInfo(rawPath).fileName();
+    if (image.isNull()) {
+        showStatus(tr("No camera JPEG for %1; comparing with the original instead.").arg(fileName));
+    } else if (embedded) {
+        showStatus(tr("No camera JPEG next to %1; showing the embedded preview (%2 x %3).")
+                       .arg(fileName)
+                       .arg(image.width())
+                       .arg(image.height()));
+    }
+    updateCompareReference();
+}
+
+void MainWindow::syncOriginalScrollPosition()
+{
+    if (!m_originalPane->isVisible()) {
+        return;
+    }
+    m_syncingScroll = true;
+    m_originalScrollArea->horizontalScrollBar()->setValue(
+        m_previewScrollArea->horizontalScrollBar()->value());
+    m_originalScrollArea->verticalScrollBar()->setValue(
+        m_previewScrollArea->verticalScrollBar()->value());
+    m_syncingScroll = false;
+}
+
+void MainWindow::showImageContextMenu(const QString &path, const QPoint &globalPosition)
+{
+    // An image that is no longer in its folder can only leave the library.
+    for (int row = 0; row < m_fileList->count(); ++row) {
+        QListWidgetItem *item = m_fileList->item(row);
+        if (isLockedItem(item) && listItemPath(item) == path) {
+            return; // Nothing can be done with a locked file.
+        }
+        if (!isMissingItem(item) || listItemPath(item) != path) {
+            continue;
+        }
+        QMenu missingMenu(this);
+        const QAction *removeAction = missingMenu.addAction(tr("Remove from Catalog"));
+        if (missingMenu.exec(globalPosition) == removeAction) {
+            const QString key = item->data(kItemLibraryKeyRole).toString();
+            m_library.removeByKey(key);
+            m_catalog.remove(key);
+            scheduleCatalogFlush();
+            delete m_fileList->takeItem(row);
+            refreshMissingImages();
+            if (!m_fileList->currentItem() && m_fileList->count() > 0) {
+                m_fileList->setCurrentRow(0);
+            }
+        }
+        return;
+    }
+    QMenu menu(this);
+    const QAction *propertiesAction = menu.addAction(tr("Properties..."));
+    QAction *removeSettingsAction = menu.addAction(tr("Remove Develop Settings"));
+    removeSettingsAction->setEnabled(m_imageSettingsManager->hasImageSettings(path));
+    removeSettingsAction->setToolTip(
+        tr("Deletes the sidecar file of the image, which returns it to the Default preset."));
+    const QAction *chosen = menu.exec(globalPosition);
+    if (chosen == propertiesAction) {
+        showImageProperties(path);
+    } else if (chosen == removeSettingsAction) {
+        removeDevelopSettings(path);
+    }
+}
+
+void MainWindow::showImageProperties(const QString &path)
+{
+    if (!m_propertiesWindow) {
+        m_propertiesWindow = new ImagePropertiesWindow(this);
+    }
+    m_propertiesWindow->showFile(path);
+    m_propertiesWindow->show();
+    m_propertiesWindow->raise();
+    m_propertiesWindow->activateWindow();
+}
+
+Qt::CursorShape MainWindow::idlePreviewCursor() const
+{
+    if (m_whiteBalancePickerButton->isChecked() || m_markDefectButton->isChecked()) {
+        return Qt::CrossCursor;
+    }
+    return m_scene ? Qt::OpenHandCursor : Qt::ArrowCursor;
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
@@ -1329,7 +2623,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     }
 
     if (watched == m_exposureToolsWindow) {
-        if (event->type() == QEvent::Close) {
+        if (event->type() == QEvent::Close && m_exposureToolsWindow->isWindow()) {
             appSettings().setValue(QStringLiteral("windows/exposureToolsGeometry"),
                                    m_exposureToolsWindow->saveGeometry());
             appSettings().setValue(
@@ -1343,13 +2637,27 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         }
     }
 
-    if ((watched == m_previewLabel || watched == m_previewScrollArea->viewport()) && m_scene) {
+    const bool editedView =
+        watched == m_previewLabel || watched == m_previewScrollArea->viewport();
+    const bool originalView =
+        watched == m_originalCanvas || watched == m_originalScrollArea->viewport();
+    if ((editedView || originalView) && m_scene) {
+        // The original view only pans and zooms; the picker and the dead
+        // pixel marker work on the edited view.
         const bool pickerActive =
-            m_whiteBalancePickerButton->isChecked() && hasCurrentPreview();
+            editedView && m_whiteBalancePickerButton->isChecked() && hasCurrentPreview();
+        const bool markActive = editedView && m_markDefectButton->isChecked();
+        PreviewCanvas *canvas = editedView ? m_previewLabel : m_originalCanvas;
         switch (event->type()) {
+        case QEvent::Resize:
+            // The split line follows the visible area.
+            if (watched == m_previewScrollArea->viewport() && m_previewLabel->splitCompare()) {
+                m_previewLabel->update();
+            }
+            break;
         case QEvent::MouseButtonPress: {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
-            if (m_markDefectButton->isChecked() && mouseEvent->button() == Qt::LeftButton) {
+            if (markActive && mouseEvent->button() == Qt::LeftButton) {
                 markDefectAt(previewCanvasPosition(watched, mouseEvent->position()));
                 return true;
             }
@@ -1362,10 +2670,16 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 }
                 return true;
             }
+            if (editedView && mouseEvent->button() == Qt::LeftButton
+                && m_previewLabel->isNearSplitLine(
+                       previewCanvasPosition(watched, mouseEvent->position()))) {
+                m_splitDragging = true;
+                return true;
+            }
             if (mouseEvent->button() == Qt::LeftButton) {
                 m_previewDragging = true;
                 m_lastPreviewDragPos = mouseEvent->globalPosition().toPoint();
-                m_previewLabel->setCursor(Qt::ClosedHandCursor);
+                canvas->setCursor(Qt::ClosedHandCursor);
                 return true;
             }
             break;
@@ -1375,7 +2689,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
             if (mouseEvent->button() != Qt::LeftButton) {
                 break;
             }
-            if (!pickerActive && !m_markDefectButton->isChecked()) {
+            if (!pickerActive && !markActive) {
                 togglePreviewFitZoom(previewCanvasPosition(watched, mouseEvent->position()));
             }
             return true;
@@ -1393,10 +2707,20 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 return true;
             }
             if (delta != 0) {
-                const int step = delta > 0 ? 10 : -10;
-                m_previewZoomSlider->setValue(std::clamp(m_previewZoomSlider->value() + step,
-                                                         m_previewZoomSlider->minimum(),
-                                                         m_previewZoomSlider->maximum()));
+                // In proportion to the movement and to the zoom: one notch of a
+                // wheel (120 units) changes the zoom by a fixed share. A trackpad
+                // or a smooth wheel sends many small movements, which add up
+                // here instead of each counting as a full step.
+                m_wheelZoomRemainder += delta / 120.0 * kWheelZoomSharePerNotch
+                    * m_previewZoomSlider->value();
+                const int step = static_cast<int>(std::trunc(m_wheelZoomRemainder));
+                if (step != 0) {
+                    m_wheelZoomRemainder -= step;
+                    m_previewZoomSlider->setValue(
+                        std::clamp(m_previewZoomSlider->value() + step,
+                                   m_previewZoomSlider->minimum(),
+                                   m_previewZoomSlider->maximum()));
+                }
                 return true;
             }
             break;
@@ -1413,10 +2737,21 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 }
                 return true;
             }
+            QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (m_splitDragging) {
+                m_previewLabel->setSplitFromCanvasX(
+                    previewCanvasPosition(watched, mouseEvent->position()).x());
+                return true;
+            }
             if (!m_previewDragging) {
+                if (watched == m_previewLabel && m_previewLabel->splitCompare() && !markActive) {
+                    m_previewLabel->setCursor(
+                        m_previewLabel->isNearSplitLine(mouseEvent->position())
+                            ? Qt::SplitHCursor
+                            : idlePreviewCursor());
+                }
                 break;
             }
-            QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
             const QPoint currentPos = mouseEvent->globalPosition().toPoint();
             const QPoint delta = currentPos - m_lastPreviewDragPos;
             m_lastPreviewDragPos = currentPos;
@@ -1426,9 +2761,13 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         }
         case QEvent::MouseButtonRelease: {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton && m_splitDragging) {
+                m_splitDragging = false;
+                return true;
+            }
             if (mouseEvent->button() == Qt::LeftButton && m_previewDragging) {
                 m_previewDragging = false;
-                m_previewLabel->setCursor(Qt::OpenHandCursor);
+                canvas->setCursor(editedView ? idlePreviewCursor() : Qt::OpenHandCursor);
                 return true;
             }
             break;
@@ -1438,7 +2777,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                 m_previewLabel->hideWhiteBalancePicker();
                 break;
             }
-            if (!m_previewDragging) {
+            if (!m_previewDragging && editedView) {
                 m_previewLabel->unsetCursor();
             }
             break;
@@ -1452,17 +2791,20 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    appSettings().setValue(QStringLiteral("windows/previewGeometry"),
-                           m_previewWindow->saveGeometry());
-    appSettings().setValue(QStringLiteral("windows/exposureToolsGeometry"),
-                           m_exposureToolsWindow->saveGeometry());
+    saveLayoutState();
     appSettings().setValue(QStringLiteral("exposureTools/visible"),
                            m_showExposureToolsCheckBox->isChecked());
     appSettings().setValue(
         QStringLiteral("exposureTools/meterVisibleAreaOnly"),
         m_exposureToolsWindow->metersVisibleAreaOnly());
-    m_previewWindow->close();
-    m_exposureToolsWindow->close();
+    cancelListLoad();
+    storeDevelopedPreview();
+    m_catalog.flush();
+    waitForRender();
+    if (m_layoutMode == LayoutMode::Classic) {
+        m_previewWindow->close();
+        m_exposureToolsWindow->close();
+    }
     QMainWindow::closeEvent(event);
 }
 
@@ -1513,33 +2855,7 @@ void MainWindow::dropEvent(QDropEvent *event)
 
     if (!newFiles.isEmpty()) {
         for (const QString &file : newFiles) {
-            const QFileInfo info(file);
-            auto *item = new QListWidgetItem(QString(), m_fileList);
-            item->setToolTip(file);
-            item->setData(Qt::UserRole, file);
-            item->setSizeHint(QSize(0, 72));
-            QImage thumbnail;
-            QString thumbErr;
-            SuperCCDMetadata metadata;
-            QString metadataErr;
-            SuperCCDProcessor::extractEmbeddedThumbnail(file, thumbnail, &thumbErr);
-            SuperCCDProcessor::readMetadata(file, metadata, &metadataErr);
-            const int rotation = previewRotationFromMetadata(metadata);
-            thumbnail = rotatedThumbnail(thumbnail, rotation);
-            item->setData(kItemPreviewRotationRole, rotation);
-            item->setData(kItemIsF200RawRole, SuperCCDProcessor::isF200ExrDump(file));
-            if (!thumbErr.isEmpty()) {
-                item->setToolTip(item->toolTip() + QStringLiteral("\nThumbnail error: %1").arg(thumbErr));
-            }
-            if (!metadataErr.isEmpty()) {
-                item->setToolTip(item->toolTip() + QStringLiteral("\nMetadata error: %1").arg(metadataErr));
-            }
-            m_fileList->setItemWidget(item,
-                                      createFileListRow(info.fileName(),
-                                                        file,
-                                                        thumbnail,
-                                                        metadata,
-                                                        m_fileList));
+            addFileToList(file);
         }
 
         if (!m_fileList->currentItem() && m_fileList->count() > 0) {
@@ -1563,48 +2879,1237 @@ void MainWindow::onAddFiles()
         return;
 
     for (const QString &file : files) {
-        bool exists = false;
-        for (int i = 0; i < m_fileList->count(); ++i) {
-            if (listItemPath(m_fileList->item(i)) == file) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists) {
-            const QFileInfo info(file);
-            auto *item = new QListWidgetItem(QString(), m_fileList);
-            item->setToolTip(file);
-            item->setData(Qt::UserRole, file);
-            item->setSizeHint(QSize(0, 72));
-            QImage thumbnail;
-            QString thumbErr;
-            SuperCCDMetadata metadata;
-            QString metadataErr;
-            SuperCCDProcessor::extractEmbeddedThumbnail(file, thumbnail, &thumbErr);
-            SuperCCDProcessor::readMetadata(file, metadata, &metadataErr);
-            const int rotation = previewRotationFromMetadata(metadata);
-            thumbnail = rotatedThumbnail(thumbnail, rotation);
-            item->setData(kItemPreviewRotationRole, rotation);
-            item->setData(kItemIsF200RawRole, SuperCCDProcessor::isF200ExrDump(file));
-            if (!thumbErr.isEmpty()) {
-                item->setToolTip(item->toolTip() + QStringLiteral("\nThumbnail error: %1").arg(thumbErr));
-            }
-            if (!metadataErr.isEmpty()) {
-                item->setToolTip(item->toolTip() + QStringLiteral("\nMetadata error: %1").arg(metadataErr));
-            }
-            m_fileList->setItemWidget(item,
-                                      createFileListRow(info.fileName(),
-                                                        file,
-                                                        thumbnail,
-                                                        metadata,
-                                                        m_fileList));
-        }
+        addFileToList(file);
     }
 
     if (!m_fileList->currentItem() && m_fileList->count() > 0) {
         m_fileList->setCurrentRow(m_fileList->count() - 1);
     }
     updateControls(m_busy);
+}
+
+PreviewLibrary::Entry MainWindow::listEntryForFile(const QString &file, QString *problems)
+{
+    PreviewLibrary::Entry entry;
+    if (m_library.isOpen() && m_library.load(file, entry)) {
+        return entry;
+    }
+
+    entry = readListEntryFromRaw(file, problems);
+    if (m_library.isOpen()) {
+        m_library.save(file, entry);
+    }
+    return entry;
+}
+
+bool MainWindow::addFileToList(const QString &file, const PreviewLibrary::Entry *loaded,
+                               const QString &loadProblems)
+{
+    for (int i = 0; i < m_fileList->count(); ++i) {
+        if (listItemPath(m_fileList->item(i)) == file) {
+            if (!isMissingItem(m_fileList->item(i))) {
+                return false;
+            }
+            // The file is back: its entry as a missing image goes.
+            delete m_fileList->takeItem(i);
+            break;
+        }
+    }
+    const QFileInfo info(file);
+    auto *item = new QListWidgetItem(QString(), m_fileList);
+    item->setData(Qt::UserRole, file);
+    item->setSizeHint(QSize(0, 72));
+    QString problems = loadProblems;
+    const PreviewLibrary::Entry entry = loaded ? *loaded : listEntryForFile(file, &problems);
+    item->setToolTip(file + problems);
+    item->setData(kItemPreviewRotationRole, entry.rotation);
+    item->setData(kItemIsF200RawRole, entry.isF200Dump);
+    m_fileList->setItemWidget(item,
+                              createFileListRow(info.fileName(),
+                                                file,
+                                                entry.preview,
+                                                entry.metadata,
+                                                m_fileList));
+    setItemThumbnail(item, entry.preview);
+    updateDevelopBadge(item);
+    // Every image listed is in the catalog from then on.
+    if (m_catalog.isOpen()) {
+        const QString key = PreviewLibrary::imageKey(file);
+        m_catalog.noteImage(file, key, entry.metadata);
+        item->setData(kItemLibraryKeyRole, key);
+        applyCatalogRecord(item);
+        scheduleCatalogFlush();
+    }
+    return true;
+}
+
+void MainWindow::applyCatalogRecord(QListWidgetItem *item)
+{
+    const ImageCatalog::Record *record =
+        m_catalog.find(item->data(kItemLibraryKeyRole).toString());
+    item->setData(kItemRatingRole, record ? record->rating : 0);
+    item->setData(kItemLabelRole, record ? record->label : QString());
+    if (item == m_fileList->currentItem()) {
+        updateCatalogPanel();
+    }
+}
+
+void MainWindow::updateCatalogPanel()
+{
+    // The selected images, or the current one when nothing is selected.
+    QList<QListWidgetItem *> items = m_fileList->selectedItems();
+    if (items.isEmpty() && m_fileList->currentItem()) {
+        items.append(m_fileList->currentItem());
+    }
+    QList<ImageCatalog::Record> records;
+    int missing = 0;
+    for (const QListWidgetItem *item : std::as_const(items)) {
+        if (const ImageCatalog::Record *record =
+                m_catalog.find(item->data(kItemLibraryKeyRole).toString())) {
+            records.append(*record);
+            missing += isMissingItem(item) ? 1 : 0;
+        }
+    }
+    m_catalogPanel->setRecords(records, missing);
+}
+
+void MainWindow::scheduleCatalogFlush()
+{
+    m_catalogFlushTimer->start();
+}
+
+QListWidgetItem *MainWindow::addMissingImageToList(const ImageCatalog::Record &record)
+{
+    auto *item = new QListWidgetItem(QString(), m_fileList);
+    item->setData(Qt::UserRole, record.path());
+    item->setData(kItemMissingRole, true);
+    item->setData(kItemLibraryKeyRole, record.key);
+    item->setData(kItemIsF200RawRole, false);
+    item->setData(kItemRatingRole, record.rating);
+    item->setData(kItemLabelRole, record.label);
+    item->setToolTip(
+        PreviewLibrary::isOnConnectedVolume(record.path())
+            ? tr("%1 is no longer in its folder. It is still in the catalog.").arg(record.fileName)
+            : tr("%1 is on a volume that is not connected.").arg(record.fileName));
+    PreviewLibrary::Entry entry;
+    if (m_library.loadByKey(record.key, entry)) {
+        setItemThumbnail(item, entry.preview);
+    }
+    // Shown in the grid only: the list on the left holds the files at hand.
+    m_fileList->setRowHidden(m_fileList->row(item), true);
+    return item;
+}
+
+void MainWindow::runSearch(const QString &query)
+{
+    if (query.trimmed().isEmpty()) {
+        return;
+    }
+    if (!m_catalog.isOpen()) {
+        showStatus(tr("Open a library to search its catalog."));
+        return;
+    }
+    if (m_busy) {
+        return;
+    }
+    bool truncated = false;
+    const QList<ImageCatalog::Record> found =
+        m_catalog.search(query, kMaximumSearchResults, &truncated);
+
+    // The list shows the results instead of a folder.
+    cancelListLoad();
+    m_fileList->clear();
+    clearPreviewForEmptyList();
+    if (!m_folderWatcher->directories().isEmpty()) {
+        m_folderWatcher->removePaths(m_folderWatcher->directories());
+    }
+    m_listFolder.clear();
+    m_knownFolderFiles.clear();
+    m_arrivingFileSizes.clear();
+    m_searchActive = true;
+    m_catalogView = false;
+    m_searchQuery = query;
+    m_searchMissing.clear();
+    m_pendingFolderFiles.clear();
+    for (const ImageCatalog::Record &record : found) {
+        if (QFileInfo::exists(record.path())) {
+            m_pendingFolderFiles.append(record.path());
+        } else {
+            m_searchMissing.append(record);
+        }
+    }
+    showStatus(truncated
+                   ? tr("More than %1 images match; showing the first %1.").arg(found.size())
+                   : tr("%1 image(s) match.").arg(found.size()));
+    setCenterView(CenterView::Grid);
+    startListLoad(m_pendingFolderFiles);
+}
+
+void MainWindow::showCatalog()
+{
+    if (!m_catalog.isOpen()) {
+        showStatus(tr("Open a library to look at its catalog."));
+        return;
+    }
+    if (m_busy) {
+        return;
+    }
+    // The list shows the catalog instead of a folder, like a search result.
+    cancelListLoad();
+    const int generation = m_listGeneration.load();
+    m_fileList->clear();
+    clearPreviewForEmptyList();
+    if (!m_folderWatcher->directories().isEmpty()) {
+        m_folderWatcher->removePaths(m_folderWatcher->directories());
+    }
+    m_listFolder.clear();
+    m_knownFolderFiles.clear();
+    m_arrivingFileSizes.clear();
+    m_pendingFolderFiles.clear();
+    m_searchMissing.clear();
+    m_searchActive = true;
+    m_catalogView = true;
+    m_searchQuery.clear();
+    {
+        const QSignalBlocker blocker(m_searchEdit);
+        m_searchEdit->clear();
+        m_catalogPanel->resetSearch();
+    }
+    setCenterView(CenterView::Grid);
+    showStatus(tr("Reading the catalog..."));
+
+    QList<ImageCatalog::Record> records = m_catalog.allImages();
+    QThread *thread = QThread::create([this, generation, records]() mutable {
+        std::sort(records.begin(), records.end(),
+                  [](const ImageCatalog::Record &a, const ImageCatalog::Record &b) {
+                      return a.dateTaken != b.dateTaken ? a.dateTaken < b.dateTaken
+                                                        : a.fileName < b.fileName;
+                  });
+        // One look into each folder tells which of its images are there.
+        QHash<QString, QSet<QString>> filesInFolder;
+        QList<bool> withinReach;
+        withinReach.reserve(records.size());
+        for (const ImageCatalog::Record &record : std::as_const(records)) {
+            if (m_listGeneration.load() != generation) {
+                return;
+            }
+            auto found = filesInFolder.find(record.folder);
+            if (found == filesInFolder.end()) {
+                QSet<QString> names;
+                if (PreviewLibrary::isOnConnectedVolume(record.folder)) {
+                    const QStringList entries = QDir(record.folder).entryList(QDir::Files);
+                    names = QSet<QString>(entries.cbegin(), entries.cend());
+                }
+                found = filesInFolder.insert(record.folder, names);
+            }
+            withinReach.append(found->contains(record.fileName));
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, generation, records, withinReach]() {
+                populateCatalogView(generation, records, withinReach);
+            },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_catalogThread = thread;
+    thread->start();
+}
+
+void MainWindow::populateCatalogView(int generation, const QList<ImageCatalog::Record> &records,
+                                     const QList<bool> &withinReach)
+{
+    if (generation != m_listGeneration.load() || !m_catalogView) {
+        return;
+    }
+    QSet<QString> folders;
+    int outOfReach = 0;
+    m_fileList->setUpdatesEnabled(false);
+    m_gridView->setUpdatesEnabled(false);
+    for (qsizetype i = 0; i < records.size(); ++i) {
+        const ImageCatalog::Record &record = records.at(i);
+        const QString path = record.path();
+        const bool reachable = withinReach.at(i);
+        folders.insert(record.folder);
+        outOfReach += reachable ? 0 : 1;
+        auto *item = new QListWidgetItem(QString(), m_fileList);
+        item->setData(Qt::UserRole, path);
+        item->setData(kItemMissingRole, !reachable);
+        item->setData(kItemLibraryKeyRole, record.key);
+        item->setData(kItemIsF200RawRole, reachable && SuperCCDProcessor::isF200ExrRaw(path));
+        item->setData(kItemRatingRole, record.rating);
+        item->setData(kItemLabelRole, record.label);
+        item->setToolTip(reachable ? path
+                         : PreviewLibrary::isOnConnectedVolume(path)
+                             ? tr("%1 is no longer in its folder. It is still in the catalog.")
+                                   .arg(path)
+                             : tr("%1 is on a volume that is not connected.").arg(path));
+        if (reachable) {
+            updateDevelopBadge(item);
+        }
+        // The catalog is looked at in the grid: the list on the left holds
+        // the images of a folder or of a search.
+        m_fileList->setRowHidden(m_fileList->row(item), true);
+    }
+    m_fileList->setUpdatesEnabled(true);
+    m_gridView->setUpdatesEnabled(true);
+    // Stays, unlike other status texts: it is what the view is for.
+    m_statusClearTimer->stop();
+    m_statusLabel->setText(
+        outOfReach > 0
+            ? tr("Catalog: %1 image(s) in %2 folder(s); %3 of them not within reach.")
+                  .arg(records.size()).arg(folders.size()).arg(outOfReach)
+            : tr("Catalog: %1 image(s) in %2 folder(s).").arg(records.size()).arg(folders.size()));
+    updateControls(m_busy);
+    m_tileWindowTimer->start();
+}
+
+void MainWindow::updateTileWindow()
+{
+    if (!m_catalogView || m_centerView != CenterView::Grid) {
+        return;
+    }
+    const int count = m_fileList->count();
+    if (count == 0) {
+        return;
+    }
+    // The tiles lie in rows in the order of the list, so the first and the
+    // last visible one are found by halving.
+    const QAbstractItemModel *model = m_gridView->model();
+    const int viewHeight = m_gridView->viewport()->height();
+    const auto firstRowWhere = [count](const auto &test) {
+        int low = 0;
+        int high = count;
+        while (low < high) {
+            const int middle = (low + high) / 2;
+            if (test(middle)) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        return low;
+    };
+    const int firstVisible = firstRowWhere([this, model](int row) {
+        return m_gridView->visualRect(model->index(row, 0)).bottom() >= 0;
+    });
+    const int afterVisible = firstRowWhere([this, model, viewHeight](int row) {
+        return m_gridView->visualRect(model->index(row, 0)).top() > viewHeight;
+    });
+    const int loadFrom = std::max(0, firstVisible - kTileLoadMargin);
+    const int loadTo = std::min(count, afterVisible + kTileLoadMargin);
+    const int keepFrom = std::max(0, firstVisible - kTileKeepMargin);
+    const int keepTo = std::min(count, afterVisible + kTileKeepMargin);
+
+    for (int row = 0; row < count; ++row) {
+        if (row == keepFrom) {
+            row = keepTo;
+            if (row >= count) {
+                break;
+            }
+        }
+        QListWidgetItem *item = m_fileList->item(row);
+        if (item->data(kItemThumbnailRole).isValid()) {
+            item->setData(kItemThumbnailRole, QVariant());
+            item->setData(kItemTileTriedRole, QVariant());
+        }
+    }
+
+    if (m_tilesLoading) {
+        // The running batch comes back here when it is done.
+        return;
+    }
+    struct Request {
+        int row;
+        QString key;
+        QString path; // Empty for an image that is not within reach
+    };
+    QList<Request> requests;
+    // The visible tiles first, then those around them.
+    const auto collect = [this, &requests](int from, int to) {
+        for (int row = from; row < to && requests.size() < kTileLoadBatch; ++row) {
+            const QListWidgetItem *item = m_fileList->item(row);
+            if (item->data(kItemThumbnailRole).isValid() || item->data(kItemTileTriedRole).toBool()) {
+                continue;
+            }
+            requests.append({row, item->data(kItemLibraryKeyRole).toString(),
+                             isMissingItem(item) ? QString() : listItemPath(item)});
+        }
+    };
+    collect(firstVisible, std::min(count, afterVisible));
+    collect(std::min(count, afterVisible), loadTo);
+    collect(loadFrom, firstVisible);
+    if (requests.isEmpty() || !m_library.isOpen()) {
+        return;
+    }
+    m_tilesLoading = true;
+    const int generation = m_listGeneration.load();
+    // The worker works on its own handle of the library, which is only a path.
+    const PreviewLibrary library = m_library;
+    QThread *thread = QThread::create([this, generation, library, requests]() {
+        for (const Request &request : requests) {
+            if (m_listGeneration.load() != generation) {
+                break;
+            }
+            // An image at hand shows its developed state, as in its folder.
+            PreviewLibrary::Entry entry;
+            const bool found = (!request.path.isEmpty() && library.load(request.path, entry))
+                || library.loadByKey(request.key, entry);
+            const QImage thumbnail = found && !entry.preview.isNull()
+                ? entry.preview.scaled(kTileThumbnailSize, kTileThumbnailSize,
+                                       Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                : QImage();
+            const int rotation = entry.rotation;
+            QMetaObject::invokeMethod(
+                this,
+                [this, generation, request, thumbnail, rotation, found]() {
+                    onTileLoaded(generation, request.row, request.key, thumbnail, rotation, found);
+                },
+                Qt::QueuedConnection);
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this]() {
+                m_tilesLoading = false;
+                m_tileWindowTimer->start();
+            },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_tileThread = thread;
+    thread->start();
+}
+
+void MainWindow::onTileLoaded(int generation, int row, const QString &key,
+                              const QImage &thumbnail, int rotation, bool found)
+{
+    if (generation != m_listGeneration.load() || !m_catalogView) {
+        return;
+    }
+    QListWidgetItem *item = m_fileList->item(row);
+    // The rows may have moved, when an image was removed from the catalog.
+    if (!item || item->data(kItemLibraryKeyRole).toString() != key) {
+        return;
+    }
+    // A tile without a picture in the library is not asked for again.
+    item->setData(kItemTileTriedRole, true);
+    if (found) {
+        item->setData(kItemPreviewRotationRole, rotation);
+    }
+    if (!thumbnail.isNull()) {
+        item->setData(kItemThumbnailRole, QPixmap::fromImage(thumbnail));
+    }
+}
+
+void MainWindow::endSearch()
+{
+    m_searchActive = false;
+    m_catalogView = false;
+    m_searchMissing.clear();
+    const QString folder = appSettings().value(QStringLiteral("ui/lastFolder")).toString();
+    if (!folder.isEmpty() && !m_busy) {
+        loadFolder(folder);
+    }
+}
+
+void MainWindow::catalogFolderTree()
+{
+    if (!m_library.isOpen() || !m_catalog.isOpen()) {
+        return;
+    }
+    const QString root = QFileDialog::getExistingDirectory(
+        this, tr("Choose the folder to add to the catalog, with its subfolders"),
+        m_listFolder.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
+                               : m_listFolder);
+    if (root.isEmpty()) {
+        return;
+    }
+
+    QProgressDialog progress(tr("Looking for images..."), tr("Cancel"), 0, 0, this);
+    progress.setWindowTitle(tr("Add Folder to Catalog"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(0);
+    progress.setMinimumWidth(width() * 30 / 100);
+
+    // Reading thumbnail and shooting data of every new image takes a while,
+    // so that part runs on a worker thread. What it finds is stored here, on
+    // this thread, which owns the library and the catalog.
+    const QSet<QString> known = m_catalog.allKeys();
+    std::atomic<int> done{0};
+    std::atomic<int> total{0};
+    std::atomic<bool> cancel{false};
+    int added = 0;
+    int knownCount = 0;
+    QThread *thread = QThread::create([&, root, known]() {
+        QStringList files;
+        QDirIterator iterator(root, QDir::Files | QDir::Readable, QDirIterator::Subdirectories);
+        while (iterator.hasNext() && !cancel.load()) {
+            const QString file = iterator.next();
+            if (isSupportedInputFile(file)) {
+                files.append(file);
+            }
+        }
+        total = static_cast<int>(files.size());
+        for (const QString &file : std::as_const(files)) {
+            if (cancel.load()) {
+                break;
+            }
+            const QString key = PreviewLibrary::imageKey(file);
+            PreviewLibrary::Entry entry;
+            const bool isKnown = known.contains(key);
+            if (!isKnown) {
+                entry = readListEntryFromRaw(file, nullptr);
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, file, key, entry, isKnown, &added, &knownCount]() {
+                    if (isKnown) {
+                        ++knownCount;
+                    } else {
+                        m_library.save(file, entry);
+                        ++added;
+                    }
+                    // For a known image this only notes where it lies now.
+                    m_catalog.noteImage(file, key, entry.metadata);
+                },
+                Qt::QueuedConnection);
+            ++done;
+        }
+    });
+    thread->setStackSize(kRenderThreadStackBytes);
+    QEventLoop loop;
+    connect(thread, &QThread::finished, &loop, &QEventLoop::quit);
+    QTimer refresh;
+    connect(&refresh, &QTimer::timeout, &progress, [&]() {
+        if (total.load() > 0) {
+            progress.setLabelText(tr("%1 of %2 images are being added to the catalog...")
+                                      .arg(done.load())
+                                      .arg(total.load()));
+            progress.setMaximum(total.load());
+            progress.setValue(done.load());
+        }
+    });
+    connect(&progress, &QProgressDialog::canceled, &loop, [&]() { cancel = true; });
+    refresh.start(100);
+    thread->start();
+    loop.exec();
+    refresh.stop();
+    thread->wait();
+    delete thread;
+    // What the worker posted last is stored before the count is shown.
+    QCoreApplication::processEvents();
+    progress.reset();
+    m_catalog.flush();
+    refreshCatalogChoices();
+
+    QMessageBox::information(
+        this, tr("Add Folder to Catalog"),
+        tr("%1 image(s) added to the catalog, %2 were in it already.%3")
+            .arg(added)
+            .arg(knownCount)
+            .arg(cancel.load() ? tr("\n\nThe run was cancelled before it was complete.")
+                               : QString()));
+}
+
+void MainWindow::refreshMissingImages()
+{
+    // Search results bring their own missing images.
+    if (m_searchActive) {
+        return;
+    }
+    for (int row = m_fileList->count() - 1; row >= 0; --row) {
+        if (isMissingItem(m_fileList->item(row))) {
+            delete m_fileList->takeItem(row);
+        }
+    }
+    if (!m_catalog.isOpen() || m_listFolder.isEmpty()) {
+        return;
+    }
+    // What the catalog knows in this folder and is not among its files now.
+    const QList<ImageCatalog::Record> known = m_catalog.imagesInFolder(m_listFolder);
+    for (const ImageCatalog::Record &record : known) {
+        if (!m_knownFolderFiles.contains(record.path())) {
+            addMissingImageToList(record);
+        }
+    }
+}
+
+QStringList MainWindow::otherFilesInFolder(const QString &folder) const
+{
+    QStringList files;
+    const QFileInfoList entries =
+        QDir(folder).entryInfoList(QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo &entry : entries) {
+        // Not the raw files, and not the notes kept beside them.
+        const QString suffix = entry.suffix().toLower();
+        if (suffix == QLatin1String("superccd") || suffix == QLatin1String("xmp")
+            || isSupportedInputFile(entry.absoluteFilePath())) {
+            continue;
+        }
+        files.append(entry.absoluteFilePath());
+    }
+    return files;
+}
+
+void MainWindow::refreshOtherFiles()
+{
+    const bool wanted =
+        m_otherFilesCheckBox->isChecked() && !m_searchActive && !m_listFolder.isEmpty();
+    const QStringList files = wanted ? otherFilesInFolder(m_listFolder) : QStringList();
+    if (files == m_otherFilesShown) {
+        return;
+    }
+    m_otherFilesShown = files;
+    for (int row = m_fileList->count() - 1; row >= 0; --row) {
+        if (isLockedItem(m_fileList->item(row))) {
+            delete m_fileList->takeItem(row);
+        }
+    }
+    if (files.isEmpty()) {
+        return;
+    }
+    QFileIconProvider icons;
+    for (const QString &file : files) {
+        auto *item = new QListWidgetItem(QString(), m_fileList);
+        item->setData(Qt::UserRole, file);
+        item->setData(kItemLockedRole, true);
+        item->setData(kItemIsF200RawRole, false);
+        item->setToolTip(tr("%1 is not a raw file. It can be looked at, but not worked on.")
+                             .arg(QFileInfo(file).fileName()));
+        // Until the picture is read, and for files that are no pictures.
+        item->setData(kItemThumbnailRole, icons.icon(QFileInfo(file)).pixmap(128, 128));
+        // Shown in the grid only: the list on the left holds the raw files.
+        m_fileList->setRowHidden(m_fileList->row(item), true);
+    }
+
+    // The pictures among them are read on a worker thread, reduced while
+    // they are decoded.
+    const int generation = m_listGeneration.load();
+    QThread *thread = QThread::create([this, files, generation]() {
+        for (const QString &file : files) {
+            if (m_listGeneration.load() != generation) {
+                return;
+            }
+            QImageReader reader(file);
+            reader.setAutoTransform(true);
+            const QSize size = reader.size();
+            if (!size.isValid()) {
+                continue;
+            }
+            reader.setScaledSize(
+                size.scaled(kTileThumbnailSize, kTileThumbnailSize, Qt::KeepAspectRatio));
+            const QImage thumbnail = reader.read();
+            if (thumbnail.isNull()) {
+                continue;
+            }
+            QMetaObject::invokeMethod(
+                this,
+                [this, generation, file, thumbnail]() {
+                    if (generation != m_listGeneration.load()) {
+                        return;
+                    }
+                    for (int row = 0; row < m_fileList->count(); ++row) {
+                        QListWidgetItem *item = m_fileList->item(row);
+                        if (isLockedItem(item) && listItemPath(item) == file) {
+                            item->setData(kItemThumbnailRole, QPixmap::fromImage(thumbnail));
+                        }
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_otherFilesThread = thread;
+    thread->start();
+}
+
+void MainWindow::checkLibrary()
+{
+    if (!m_library.isOpen()) {
+        return;
+    }
+    if (QMessageBox::question(
+            this, tr("Check and Clean Up Library"),
+            tr("This removes the previews and the catalog records, with their keywords and "
+               "ratings, of images that are no longer where the library knows them. Images "
+               "on a volume that is not connected are left alone.\n\nContinue?"))
+        != QMessageBox::Yes) {
+        return;
+    }
+    const QString folder = m_library.folder();
+    QProgressDialog progress(tr("Checking the library..."), tr("Cancel"), 0, 0, this);
+    progress.setWindowTitle(tr("Check and Clean Up Library"));
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(0);
+    // Sized relative to the window, as every dialog.
+    progress.setMinimumWidth(width() * 30 / 100);
+
+    // The check reads every entry and looks at every image, which takes a
+    // while on a network volume, so it runs on a worker thread.
+    std::atomic<int> done{0};
+    std::atomic<int> total{0};
+    std::atomic<bool> cancel{false};
+    PreviewLibrary::CheckReport report;
+    QThread *thread = QThread::create([&]() {
+        report = PreviewLibrary::checkAndClean(folder, [&](int doneNow, int totalNow) {
+            done = doneNow;
+            total = totalNow;
+            return !cancel.load();
+        });
+    });
+    QEventLoop loop;
+    connect(thread, &QThread::finished, &loop, &QEventLoop::quit);
+    QTimer refresh;
+    connect(&refresh, &QTimer::timeout, &progress, [&]() {
+        progress.setMaximum(total.load());
+        progress.setValue(done.load());
+    });
+    connect(&progress, &QProgressDialog::canceled, &loop, [&]() { cancel = true; });
+    refresh.start(100);
+    thread->start();
+    loop.exec();
+    refresh.stop();
+    thread->wait();
+    delete thread;
+    progress.reset();
+
+    // The catalog: records of images that are gone.
+    int catalogRemoved = 0;
+    if (!report.cancelled) {
+        const QList<ImageCatalog::Record> records = m_catalog.allImages();
+        for (const ImageCatalog::Record &record : records) {
+            if (!QFileInfo::exists(record.path())
+                && PreviewLibrary::isOnConnectedVolume(record.path())) {
+                m_catalog.remove(record.key);
+                ++catalogRemoved;
+            }
+        }
+        m_catalog.flush();
+        refreshCatalogChoices();
+    }
+
+    QString summary = tr("%1 entries checked.\n\nRemoved:\n"
+                         "- %2 whose image is gone\n"
+                         "- %3 whose image or develop settings have changed\n"
+                         "- %4 incomplete or unreadable")
+                          .arg(report.checked)
+                          .arg(report.removedMissing)
+                          .arg(report.removedOutdated)
+                          .arg(report.removedBroken);
+    summary += tr("\n\n%1 catalog record(s) of images that are gone were removed.")
+                   .arg(catalogRemoved);
+    if (report.skippedOffline > 0) {
+        summary += tr("\n\n%1 entries belong to images on a volume that is not connected. "
+                      "They were left alone.").arg(report.skippedOffline);
+    }
+    if (report.cancelled) {
+        summary += tr("\n\nThe check was cancelled before it was complete.");
+    }
+    QMessageBox::information(this, tr("Check and Clean Up Library"), summary);
+    m_snapshotPath.clear();
+    if (!m_listFolder.isEmpty() && !m_busy) {
+        loadFolder(m_listFolder);
+    }
+}
+
+void MainWindow::setItemThumbnail(QListWidgetItem *item, const QImage &thumbnail)
+{
+    if (!item || thumbnail.isNull()) {
+        return;
+    }
+    item->setData(kItemThumbnailRole,
+                  QPixmap::fromImage(thumbnail.scaled(kTileThumbnailSize, kTileThumbnailSize,
+                                                      Qt::KeepAspectRatio,
+                                                      Qt::SmoothTransformation)));
+    QWidget *row = m_fileList->itemWidget(item);
+    if (QLabel *label = row ? row->findChild<QLabel *>(QStringLiteral("thumbLabel")) : nullptr) {
+        label->setPixmap(QPixmap::fromImage(
+            thumbnail.scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+    }
+}
+
+void MainWindow::storeDevelopedPreview()
+{
+    // Only for an image whose scene and settings are the ones shown.
+    if (!m_library.isOpen() || !m_scene || m_scenePath.isEmpty()
+        || m_scenePath != m_savedImageStatePath || m_scenePath != m_lastPreviewedInputPath) {
+        return;
+    }
+    const QFileInfo sidecar(ImageSettingsManager::sidecarPath(m_scenePath));
+    if (!sidecar.exists()) {
+        return;
+    }
+    const qint64 stamp = sidecar.lastModified().toMSecsSinceEpoch();
+    if (m_snapshotPath == m_scenePath && m_snapshotStamp == stamp) {
+        return;
+    }
+
+    // The camera preview and the list data are in the library already,
+    // unless the library was opened after the image was listed.
+    listEntryForFile(m_scenePath, nullptr);
+    const QSize size = QSize(m_scene->width, m_scene->height)
+                           .scaled(PreviewLibrary::kPreviewSize, PreviewLibrary::kPreviewSize,
+                                   Qt::KeepAspectRatio);
+    const QImage snapshot = PreviewImageProcessing::renderRegion8(
+        *m_scene, currentEditParams(), QRectF(0, 0, m_scene->width, m_scene->height), size);
+    if (snapshot.isNull() || !m_library.saveDeveloped(m_scenePath, snapshot)) {
+        return;
+    }
+    m_snapshotPath = m_scenePath;
+    m_snapshotStamp = stamp;
+    for (int row = 0; row < m_fileList->count(); ++row) {
+        if (listItemPath(m_fileList->item(row)) == m_scenePath) {
+            setItemThumbnail(m_fileList->item(row), snapshot);
+        }
+    }
+}
+
+void MainWindow::showLibraryPlaceholder(const QString &path)
+{
+    if (path == m_scenePath && !m_previewLabel->hasPlaceholder()) {
+        return;
+    }
+    PreviewLibrary::Entry entry;
+    if (!m_library.isOpen() || !m_library.load(path, entry)) {
+        return;
+    }
+    // Without a scene the canvas has no size of its own yet.
+    if (!m_scene) {
+        m_previewLabel->setMinimumSize(1, 1);
+        m_previewLabel->resize(m_previewScrollArea->maximumViewportSize());
+    }
+    m_previewLabel->setPlaceholder(entry.preview, tr("Library preview"));
+}
+
+bool MainWindow::openLibrary(const QString &folder)
+{
+    if (!m_library.open(folder)) {
+        return false;
+    }
+    m_catalog.open(folder);
+    m_folderPanel->setCatalogShown(m_catalog.isOpen());
+    refreshCatalogChoices();
+    QSettings settings = appSettings();
+    settings.setValue(QStringLiteral("ui/libraryPath"), folder);
+    QStringList recent = settings.value(QStringLiteral("ui/recentLibraries")).toStringList();
+    recent.removeAll(folder);
+    recent.prepend(folder);
+    while (recent.size() > kMaximumRecentLibraries) {
+        recent.removeLast();
+    }
+    settings.setValue(QStringLiteral("ui/recentLibraries"), recent);
+    rebuildLibraryMenu();
+    m_snapshotPath.clear();
+    showStatus(tr("Library: %1").arg(QDir::toNativeSeparators(folder)));
+    // The list shows the previews of the library that is open.
+    if (!m_listFolder.isEmpty() && !m_busy) {
+        loadFolder(m_listFolder);
+    }
+    return true;
+}
+
+void MainWindow::chooseNewLibrary()
+{
+    const QString parent = QFileDialog::getExistingDirectory(
+        this, tr("Choose the folder to create the library in"),
+        QStandardPaths::writableLocation(QStandardPaths::PicturesLocation));
+    if (parent.isEmpty()) {
+        return;
+    }
+    const QString folder = PreviewLibrary::createIn(parent);
+    if (folder.isEmpty() || !openLibrary(folder)) {
+        QMessageBox::warning(this, tr("New Library"),
+                             tr("A library could not be created in %1.")
+                                 .arg(QDir::toNativeSeparators(parent)));
+    }
+}
+
+void MainWindow::chooseExistingLibrary()
+{
+    const QString start = m_library.isOpen()
+        ? QFileInfo(m_library.folder()).absolutePath()
+        : QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    QString folder = QFileDialog::getExistingDirectory(this, tr("Open Library"), start);
+    if (folder.isEmpty()) {
+        return;
+    }
+    // The folder that holds the library is accepted as well.
+    if (!PreviewLibrary::isLibrary(folder)) {
+        const QStringList inside = QDir(folder).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString &name : inside) {
+            if (PreviewLibrary::isLibrary(QDir(folder).filePath(name))) {
+                folder = QDir(folder).filePath(name);
+                break;
+            }
+        }
+    }
+    if (!openLibrary(folder)) {
+        QMessageBox::warning(this, tr("Open Library"),
+                             tr("%1 is not a library. Use New Library to create one.")
+                                 .arg(QDir::toNativeSeparators(folder)));
+    }
+}
+
+void MainWindow::rebuildLibraryMenu()
+{
+    m_libraryMenu->clear();
+    QAction *current = m_libraryMenu->addAction(
+        m_library.isOpen() ? QDir::toNativeSeparators(m_library.folder()) : tr("No library open"));
+    current->setEnabled(false);
+    m_libraryMenu->addSeparator();
+    connect(m_libraryMenu->addAction(tr("New Library...")), &QAction::triggered, this,
+            &MainWindow::chooseNewLibrary);
+    connect(m_libraryMenu->addAction(tr("Open Library...")), &QAction::triggered, this,
+            &MainWindow::chooseExistingLibrary);
+
+    QMenu *recentMenu = m_libraryMenu->addMenu(tr("Recent Libraries"));
+    const QStringList recent =
+        appSettings().value(QStringLiteral("ui/recentLibraries")).toStringList();
+    for (const QString &folder : recent) {
+        if (folder == m_library.folder() || !PreviewLibrary::isLibrary(folder)) {
+            continue;
+        }
+        connect(recentMenu->addAction(QDir::toNativeSeparators(folder)), &QAction::triggered,
+                this, [this, folder]() { openLibrary(folder); });
+    }
+    recentMenu->setEnabled(!recentMenu->isEmpty());
+
+    m_libraryMenu->addSeparator();
+    QAction *catalogAction = m_libraryMenu->addAction(tr("Add Folder to Catalog..."));
+    catalogAction->setEnabled(m_library.isOpen());
+    catalogAction->setToolTip(
+        tr("Records every image of a folder and its subfolders in the catalog, so the "
+           "search finds them."));
+    connect(catalogAction, &QAction::triggered, this, &MainWindow::catalogFolderTree);
+    QAction *checkAction = m_libraryMenu->addAction(tr("Check and Clean Up Library..."));
+    checkAction->setEnabled(m_library.isOpen());
+    checkAction->setToolTip(
+        tr("Checks every entry and removes those whose image is gone or has changed."));
+    connect(checkAction, &QAction::triggered, this, &MainWindow::checkLibrary);
+    QAction *clearAction = m_libraryMenu->addAction(tr("Clear Library..."));
+    clearAction->setEnabled(m_library.isOpen());
+    connect(clearAction, &QAction::triggered, this, [this]() {
+        if (QMessageBox::question(this, tr("Clear Library"),
+                                  tr("Delete all previews of this library? They are made again "
+                                     "from the raw files when a folder is listed."))
+            != QMessageBox::Yes) {
+            return;
+        }
+        m_library.clear();
+        m_snapshotPath.clear();
+        if (!m_listFolder.isEmpty() && !m_busy) {
+            loadFolder(m_listFolder);
+        }
+    });
+}
+
+void MainWindow::startSession()
+{
+    // The library used last, or another one known from before.
+    QStringList candidates = {appSettings().value(QStringLiteral("ui/libraryPath")).toString()};
+    candidates += appSettings().value(QStringLiteral("ui/recentLibraries")).toStringList();
+    for (const QString &folder : candidates) {
+        if (m_library.open(folder)) {
+            m_catalog.open(folder);
+            m_folderPanel->setCatalogShown(m_catalog.isOpen());
+            refreshCatalogChoices();
+            appSettings().setValue(QStringLiteral("ui/libraryPath"), folder);
+            break;
+        }
+    }
+    rebuildLibraryMenu();
+    if (!m_library.isOpen()) {
+        QMessageBox question(this);
+        question.setWindowTitle(tr("Preview Library"));
+        question.setText(tr("There is no preview library yet."));
+        question.setInformativeText(
+            tr("The library keeps a small preview of every image shown, so folders are "
+               "listed quickly and developed images show their result in the list. "
+               "Choose a folder to create it in; more libraries can be added later under "
+               "Library. Without a library, the previews are read from the raw files each time."));
+        QPushButton *chooseButton =
+            question.addButton(tr("Choose Folder..."), QMessageBox::AcceptRole);
+        question.addButton(tr("Not Now"), QMessageBox::RejectRole);
+        question.exec();
+        if (question.clickedButton() == chooseButton) {
+            chooseNewLibrary();
+        }
+    }
+
+    // The single-window layout opens the folder used last.
+    const QString lastFolder = appSettings().value(QStringLiteral("ui/lastFolder")).toString();
+    if (m_layoutMode == LayoutMode::Unified && !lastFolder.isEmpty()) {
+        m_folderPanel->selectFolder(lastFolder);
+    }
+}
+
+void MainWindow::loadFolder(const QString &folder)
+{
+    QStringList files;
+    const QFileInfoList entries = QDir(folder).entryInfoList(
+        QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo &entry : entries) {
+        const QString file = entry.absoluteFilePath();
+        if (isSupportedInputFile(file)) {
+            files.append(file);
+        }
+    }
+    // The list, the grid and the preview always show the folder selected: a
+    // folder without raw files empties them.
+
+    cancelListLoad();
+    // A folder takes the place of search results.
+    m_searchActive = false;
+    m_catalogView = false;
+    m_searchMissing.clear();
+    {
+        const QSignalBlocker blocker(m_searchEdit);
+        m_searchEdit->clear();
+        m_catalogPanel->resetSearch();
+    }
+    m_fileList->clear();
+    clearPreviewForEmptyList();
+    m_pendingFolderFiles = files;
+    if (!m_folderWatcher->directories().isEmpty()) {
+        m_folderWatcher->removePaths(m_folderWatcher->directories());
+    }
+    m_folderWatcher->addPath(folder);
+    m_listFolder = folder;
+    m_knownFolderFiles = QSet<QString>(files.cbegin(), files.cend());
+    m_arrivingFileSizes.clear();
+    // Only a folder with images counts as used, for the next start and for
+    // the recent folders.
+    if (!files.isEmpty()) {
+        appSettings().setValue(QStringLiteral("ui/lastFolder"), folder);
+        m_folderPanel->noteFolderUsed(folder);
+        showStatus(tr("Loading %1 file(s) from %2...")
+                       .arg(files.size())
+                       .arg(QDir::toNativeSeparators(folder)));
+    }
+    startListLoad(m_pendingFolderFiles);
+}
+
+// Reading the thumbnail and metadata of every file takes a while for a full
+// memory card, so the list is filled a few files at a time.
+void MainWindow::startListLoad(const QStringList &files)
+{
+    cancelListLoad();
+    const int generation = m_listGeneration.load();
+    m_listLoading = true;
+    m_listTotal = static_cast<int>(files.size());
+    m_listDone = 0;
+    m_listNew = 0;
+    m_listQueued = 0;
+    if (files.isEmpty()) {
+        finishListLoad();
+        return;
+    }
+    m_listProgress->setRange(0, m_listTotal);
+    m_listProgress->setValue(0);
+    m_listProgress->show();
+
+    // The worker works on its own handle of the library, which is only a path.
+    const PreviewLibrary library = m_library;
+    QThread *thread = QThread::create([this, files, generation, library]() {
+        for (const QString &file : files) {
+            // Not far ahead of the window, and not at all for a list that is gone.
+            while (m_listQueued.load() > kListLoaderBacklog
+                   && m_listGeneration.load() == generation) {
+                QThread::msleep(5);
+            }
+            if (m_listGeneration.load() != generation) {
+                return;
+            }
+            PreviewLibrary::Entry entry;
+            QString problems;
+            const bool known = library.isOpen() && library.load(file, entry);
+            if (!known) {
+                entry = readListEntryFromRaw(file, &problems);
+            }
+            ++m_listQueued;
+            QMetaObject::invokeMethod(
+                this,
+                [this, generation, file, entry, known, problems]() {
+                    onListFileLoaded(generation, file, entry, known, problems);
+                },
+                Qt::QueuedConnection);
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, generation]() {
+                if (generation == m_listGeneration.load()) {
+                    finishListLoad();
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->setStackSize(kRenderThreadStackBytes);
+    m_listThread = thread;
+    thread->start();
+}
+
+void MainWindow::cancelListLoad()
+{
+    // A running loader notices that it is no longer the current one.
+    ++m_listGeneration;
+    m_listLoading = false;
+    m_listProgress->hide();
+}
+
+void MainWindow::onListFileLoaded(int generation, const QString &file,
+                                  const PreviewLibrary::Entry &entry, bool known,
+                                  const QString &problems)
+{
+    --m_listQueued;
+    if (generation != m_listGeneration.load()) {
+        return;
+    }
+    if (!known) {
+        ++m_listNew;
+        if (m_library.isOpen() && !entry.preview.isNull()) {
+            m_library.save(file, entry);
+        }
+    }
+    addFileToList(file, &entry, problems);
+    if (!m_fileList->currentItem() && m_fileList->count() > 0) {
+        m_fileList->setCurrentRow(0);
+    }
+    m_listProgress->setValue(++m_listDone);
+    // Not cleared after a few seconds like other status texts.
+    m_statusClearTimer->stop();
+    m_statusLabel->setText(m_listNew > 0 && m_catalog.isOpen()
+                               ? tr("%1 of %2 images are being added to the catalog...")
+                                     .arg(m_listDone)
+                                     .arg(m_listTotal)
+                               : tr("%1 of %2 images listed...").arg(m_listDone).arg(m_listTotal));
+}
+
+void MainWindow::finishListLoad()
+{
+    m_listLoading = false;
+    m_listProgress->hide();
+    int listed = 0;
+    for (int row = 0; row < m_fileList->count(); ++row) {
+        listed += isPassiveItem(m_fileList->item(row)) ? 0 : 1;
+    }
+    const int before = m_fileList->count();
+    if (m_searchActive) {
+        for (const ImageCatalog::Record &record : std::as_const(m_searchMissing)) {
+            addMissingImageToList(record);
+        }
+        m_searchMissing.clear();
+    } else {
+        refreshMissingImages();
+    }
+    const int missing = m_fileList->count() - before;
+    m_otherFilesShown.clear();
+    refreshOtherFiles();
+    refreshCatalogChoices();
+    if (m_searchActive) {
+        showStatus(missing > 0
+                       ? tr("Found %1 image(s); %2 more are in the catalog but not within "
+                            "reach.").arg(listed).arg(missing)
+                       : tr("Found %1 image(s).").arg(listed));
+    } else if (listed == 0 && missing == 0) {
+        showStatus(m_otherFilesShown.isEmpty()
+                       ? tr("No RAF or F200EXR RAW files in %1.")
+                             .arg(QDir::toNativeSeparators(m_listFolder))
+                       : tr("No RAF or F200EXR RAW files in %1; %2 other file(s) shown.")
+                             .arg(QDir::toNativeSeparators(m_listFolder))
+                             .arg(m_otherFilesShown.size()));
+    } else if (m_listNew > 0 && m_catalog.isOpen()) {
+        showStatus(tr("Listed %1 file(s), %2 of them new in the catalog.")
+                       .arg(listed)
+                       .arg(m_listNew));
+    } else {
+        showStatus(missing > 0
+                       ? tr("Listed %1 file(s); %2 more are in the catalog but no longer "
+                            "in the folder.").arg(listed).arg(missing)
+                       : tr("Listed %1 file(s).").arg(listed));
+    }
+    updateControls(m_busy);
+}
+
+void MainWindow::refreshCatalogChoices()
+{
+    m_catalogPanel->setCatalogChoices(m_catalog.allKeywords(), m_catalog.allIsoValues());
+}
+
+void MainWindow::rescanFolder()
+{
+    if (m_listFolder.isEmpty()) {
+        return;
+    }
+    // Not while a preview or conversion runs, or while the list is still filling.
+    if (m_busy || m_listLoading) {
+        m_folderRescanTimer->start();
+        return;
+    }
+
+    QSet<QString> present;
+    QStringList arrived;
+    bool waiting = false;
+    const QFileInfoList entries = QDir(m_listFolder).entryInfoList(
+        QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+    for (const QFileInfo &entry : entries) {
+        const QString file = entry.absoluteFilePath();
+        if (!isSupportedInputFile(file)) {
+            continue;
+        }
+        present.insert(file);
+        if (m_knownFolderFiles.contains(file)) {
+            continue;
+        }
+        // Listed once the size is the same at two looks in a row.
+        const auto seen = m_arrivingFileSizes.constFind(file);
+        if (seen != m_arrivingFileSizes.constEnd() && seen.value() == entry.size()
+            && entry.size() > 0) {
+            arrived.append(file);
+        } else {
+            m_arrivingFileSizes.insert(file, entry.size());
+            waiting = true;
+        }
+    }
+
+    int removed = 0;
+    for (int row = m_fileList->count() - 1; row >= 0; --row) {
+        const QString file = listItemPath(m_fileList->item(row));
+        if (isPassiveItem(m_fileList->item(row))) {
+            continue;
+        }
+        if (QFileInfo(file).absolutePath() == m_listFolder && !present.contains(file)) {
+            delete m_fileList->takeItem(row);
+            ++removed;
+        }
+    }
+    m_knownFolderFiles.intersect(present);
+    for (const QString &file : arrived) {
+        m_arrivingFileSizes.remove(file);
+        m_knownFolderFiles.insert(file);
+        addFileToList(file);
+    }
+
+    if (removed > 0 || !arrived.isEmpty()) {
+        // A file that went stays visible in the grid as a missing image.
+        refreshMissingImages();
+        if (m_fileList->count() == 0) {
+            clearPreviewForEmptyList();
+        } else if (!m_fileList->currentItem()) {
+            m_fileList->setCurrentRow(0);
+        }
+        showStatus(tr("Image list updated: %1 added, %2 removed.").arg(arrived.size()).arg(removed));
+        updateControls(m_busy);
+    }
+    // Other files of the folder may have come or gone.
+    refreshOtherFiles();
+    // Sidecar files may have been copied in or deleted along with the images.
+    for (int row = 0; row < m_fileList->count(); ++row) {
+        updateDevelopBadge(m_fileList->item(row));
+    }
+    if (waiting) {
+        m_folderRescanTimer->start();
+    }
 }
 
 void MainWindow::onRemoveSelectedFiles()
@@ -1630,6 +4135,8 @@ void MainWindow::onRemoveSelectedFiles()
 
 void MainWindow::onRemoveAllFiles()
 {
+    cancelListLoad();
+    m_pendingFolderFiles.clear();
     if (m_fileList->count() == 0) {
         return;
     }
@@ -1641,10 +4148,14 @@ void MainWindow::onRemoveAllFiles()
 void MainWindow::clearPreviewForEmptyList()
 {
     m_scene.reset();
+    m_scenePath.clear();
+    updateCompareReference();
     m_scopeScene.reset();
     m_adjustedDisplayImage = QImage();
     m_exposureScopeTimer->stop();
     m_previewLabel->clearScene();
+    m_originalCanvas->clearScene();
+    m_originalCanvas->unsetCursor();
     m_previewLabel->clear();
     m_previewLabel->setText(tr("Preview not generated."));
     m_previewLabel->unsetCursor();
@@ -1659,38 +4170,143 @@ void MainWindow::onSelectOutputFolder()
                                                        m_outputFolder->text());
     if (!folder.isEmpty()) {
         m_outputFolder->setText(folder);
-        m_imageSettingsManager->setOutputFolder(folder);
     }
+}
+
+QString MainWindow::outputFolderFor(const QString &inputPath) const
+{
+    return m_outputInSourceFolderCheckBox->isChecked() ? QFileInfo(inputPath).absolutePath()
+                                                       : m_outputFolder->text().trimmed();
 }
 
 bool MainWindow::convertOneFile(const QString &inputPath,
                                 const QString &outputFolder,
                                 const ConversionSettings &settings,
-                                QString &error)
+                                QString &error,
+                                QString *outputPath)
 {
     QString baseName = QFileInfo(inputPath).completeBaseName();
     QString suffix;
     suffix = QStringLiteral("_6MP_CFA");
-    const QString outputPath = QDir(outputFolder).filePath(baseName + suffix + ".dng");
+    const QString dngPath = QDir(outputFolder).filePath(baseName + suffix + ".dng");
     showStatus(tr("Processing %1...").arg(QFileInfo(inputPath).fileName()));
-    return m_processor.process(inputPath, outputPath, settings, error);
+    const QMutexLocker processorLocker(&m_processorMutex);
+    if (!m_processor.process(inputPath, dngPath, settings, error)) {
+        return false;
+    }
+    if (outputPath) {
+        // With Export S/R Planes the merged image is one of three files.
+        const QString mergedPath = dngPath.chopped(4) + QStringLiteral("_sr_merged.dng");
+        *outputPath = !QFile::exists(dngPath) && QFile::exists(mergedPath) ? mergedPath : dngPath;
+    }
+    return true;
+}
+
+void MainWindow::refreshRawTherapeeAvailability()
+{
+    m_rawTherapeeAvailable = !RawTherapeeLink::executablePath().isEmpty();
+    const QString missing =
+        tr("RawTherapee was not found. Tools > Locate RawTherapee... points the application to it.");
+    m_openInRawTherapeeCheckBox->setEnabled(!m_busy && m_rawTherapeeAvailable);
+    m_openInRawTherapeeCheckBox->setToolTip(
+        m_rawTherapeeAvailable
+            ? tr("Opens the DNG in RawTherapee after Convert. After Convert All, RawTherapee "
+                 "opens the output folder.")
+            : missing);
+    if (m_installRawTherapeeProfileAction) {
+        m_installRawTherapeeProfileAction->setEnabled(m_rawTherapeeAvailable);
+        m_installRawTherapeeProfileAction->setToolTip(m_rawTherapeeAvailable ? QString() : missing);
+    }
+}
+
+void MainWindow::locateRawTherapee()
+{
+    const QString current = RawTherapeeLink::executablePath();
+#if defined(Q_OS_MACOS)
+    const QString startFolder = QStringLiteral("/Applications");
+    const QString filter = tr("Applications (*.app)");
+#else
+    const QString startFolder = current.isEmpty() ? QDir::homePath() : QFileInfo(current).path();
+    const QString filter = tr("RawTherapee (rawtherapee rawtherapee.exe);;All files (*)");
+#endif
+    const QString chosen =
+        QFileDialog::getOpenFileName(this, tr("Locate RawTherapee"), startFolder, filter);
+    if (chosen.isEmpty()) {
+        return;
+    }
+    if (!RawTherapeeLink::setApplicationPath(chosen)) {
+        QMessageBox::warning(this, tr("Locate RawTherapee"),
+                             tr("This is not a RawTherapee application:\n%1").arg(chosen));
+        return;
+    }
+    refreshRawTherapeeAvailability();
+    showStatus(tr("RawTherapee: %1").arg(RawTherapeeLink::executablePath()));
+}
+
+void MainWindow::installRawTherapeeProfile()
+{
+    QString path;
+    QString error;
+    RawTherapeeLink::InstallResult result = RawTherapeeLink::installProfile(false, &path, &error);
+    if (result == RawTherapeeLink::InstallResult::Differs) {
+        const auto overwrite = QMessageBox::question(
+            this, tr("Install RawTherapee Profile"),
+            tr("RawTherapee already has a different profile of this name:\n%1\n\n"
+               "Replace it with the one of this application?").arg(path));
+        if (overwrite != QMessageBox::Yes) {
+            return;
+        }
+        result = RawTherapeeLink::installProfile(true, &path, &error);
+    }
+    switch (result) {
+    case RawTherapeeLink::InstallResult::Installed:
+        QMessageBox::information(
+            this, tr("Install RawTherapee Profile"),
+            tr("The profile was copied to\n%1\n\nRawTherapee lists it as s3pro_dng in its "
+               "processing profiles after its next start.").arg(path));
+        break;
+    case RawTherapeeLink::InstallResult::AlreadyInstalled:
+        QMessageBox::information(this, tr("Install RawTherapee Profile"),
+                                 tr("The profile is already installed:\n%1").arg(path));
+        break;
+    case RawTherapeeLink::InstallResult::Failed:
+        QMessageBox::warning(this, tr("Install RawTherapee Profile"), error);
+        break;
+    case RawTherapeeLink::InstallResult::Differs:
+        break;
+    }
+}
+
+void MainWindow::openConvertedInRawTherapee(const QStringList &dngPaths)
+{
+    if (dngPaths.isEmpty() || !m_openInRawTherapeeCheckBox->isChecked()) {
+        return;
+    }
+    QString error;
+    const QString target = dngPaths.size() == 1 ? dngPaths.first()
+                                                : QFileInfo(dngPaths.first()).path();
+    if (!RawTherapeeLink::open(target, &error)) {
+        refreshRawTherapeeAvailability();
+        showStatus(tr("Conversion completed. %1").arg(error));
+    }
 }
 
 void MainWindow::onConvertCurrent()
 {
+    cancelPrefetch();
     if (m_fileList->count() == 0) {
         showStatus(tr("Please add at least one RAF file."));
         return;
     }
 
     QListWidgetItem *currentItem = m_fileList->currentItem();
-    if (!currentItem) {
+    if (!currentItem || isPassiveItem(currentItem)) {
         showStatus(tr("Please select a RAF file from the list."));
         return;
     }
 
     const QString inputPath = listItemPath(currentItem);
-    const QString outputFolder = m_outputFolder->text().trimmed();
+    const QString outputFolder = outputFolderFor(inputPath);
     if (outputFolder.isEmpty()) {
         showStatus(tr("Please select an output folder."));
         return;
@@ -1705,6 +4321,7 @@ void MainWindow::onConvertCurrent()
 
         QString error;
         superccd::SceneImagePtr scene;
+        const QMutexLocker processorLocker(&m_processorMutex);
         if (!m_processor.renderScene(inputPath, currentSettings(), scene, error)) {
             showStatus(tr("Preview failed: %1").arg(error));
             m_busy = false;
@@ -1721,10 +4338,14 @@ void MainWindow::onConvertCurrent()
     QCoreApplication::processEvents();
     const ConversionSettings settings = currentSettings();
     bool success = true;
+    QStringList converted;
 
     try {
         QString error;
-        if (!convertOneFile(m_lastPreviewedInputPath, outputFolder, settings, error)) {
+        QString dngPath;
+        if (convertOneFile(m_lastPreviewedInputPath, outputFolder, settings, error, &dngPath)) {
+            converted.append(dngPath);
+        } else {
             showStatus(tr("Failed: %1").arg(error));
             success = false;
         }
@@ -1752,6 +4373,7 @@ void MainWindow::onConvertCurrent()
 
     if (success) {
         showStatus(tr("Conversion completed."));
+        openConvertedInRawTherapee(converted);
     }
 
     m_busy = false;
@@ -1760,13 +4382,13 @@ void MainWindow::onConvertCurrent()
 
 void MainWindow::onConvertAll()
 {
+    cancelPrefetch();
     if (m_fileList->count() == 0) {
         showStatus(tr("Please add at least one RAF file."));
         return;
     }
 
-    const QString outputFolder = m_outputFolder->text().trimmed();
-    if (outputFolder.isEmpty()) {
+    if (outputFolderFor(QString()).isEmpty() && !m_outputInSourceFolderCheckBox->isChecked()) {
         showStatus(tr("Please select an output folder."));
         return;
     }
@@ -1776,16 +4398,22 @@ void MainWindow::onConvertAll()
     QCoreApplication::processEvents();
     const ConversionSettings settings = currentSettings();
     bool success = true;
+    QStringList converted;
 
     try {
         for (int i = 0; i < m_fileList->count(); ++i) {
+            if (isPassiveItem(m_fileList->item(i))) {
+                continue;
+            }
             QString error;
             const QString inputPath = listItemPath(m_fileList->item(i));
-            if (!convertOneFile(inputPath, outputFolder, settings, error)) {
+            QString dngPath;
+            if (!convertOneFile(inputPath, outputFolderFor(inputPath), settings, error, &dngPath)) {
                 showStatus(tr("Failed: %1").arg(error));
                 success = false;
                 break;
             }
+            converted.append(dngPath);
         }
     } catch (const std::exception &ex) {
         QString logPath = QDir(QCoreApplication::applicationDirPath()).filePath("last_error.log");
@@ -1811,6 +4439,7 @@ void MainWindow::onConvertAll()
 
     if (success) {
         showStatus(tr("Conversion completed."));
+        openConvertedInRawTherapee(converted);
     }
 
     m_busy = false;
@@ -1819,6 +4448,7 @@ void MainWindow::onConvertAll()
 
 void MainWindow::onExportRaf(bool allFiles)
 {
+    cancelPrefetch();
     QStringList inputs;
     if (allFiles) {
         for (int i = 0; i < m_fileList->count(); ++i) {
@@ -1835,8 +4465,7 @@ void MainWindow::onExportRaf(bool allFiles)
         return;
     }
 
-    const QString outputFolder = m_outputFolder->text().trimmed();
-    if (outputFolder.isEmpty()) {
+    if (outputFolderFor(QString()).isEmpty() && !m_outputInSourceFolderCheckBox->isChecked()) {
         showStatus(tr("Please select an output folder."));
         return;
     }
@@ -1852,8 +4481,16 @@ void MainWindow::onExportRaf(bool allFiles)
                        .arg(exported + failures.size() + 1)
                        .arg(inputs.size()));
         QCoreApplication::processEvents();
-        const QString outputPath = QDir(outputFolder).filePath(info.completeBaseName() + QStringLiteral(".RAF"));
+        const QString outputPath =
+            QDir(outputFolderFor(inputPath)).filePath(info.completeBaseName() + QStringLiteral(".RAF"));
         QString error;
+        if (QFileInfo(outputPath) == info) {
+            // A RAF exported next to itself would be overwritten while it is read.
+            failures.append(tr("%1: the export would replace the file itself")
+                                .arg(info.fileName()));
+            continue;
+        }
+        const QMutexLocker processorLocker(&m_processorMutex);
         if (m_processor.exportRaf(inputPath, outputPath, error)) {
             ++exported;
         } else {
@@ -1864,7 +4501,9 @@ void MainWindow::onExportRaf(bool allFiles)
     updateControls(false);
 
     if (failures.isEmpty()) {
-        showStatus(tr("Exported %1 RAF file(s) to %2.").arg(exported).arg(outputFolder));
+        showStatus(tr("Exported %1 RAF file(s) to %2.")
+                       .arg(exported)
+                       .arg(outputFolderFor(inputs.first())));
     } else {
         showStatus(tr("Exported %1 RAF file(s); %2 failed. %3")
                        .arg(exported)
@@ -1875,48 +4514,295 @@ void MainWindow::onExportRaf(bool allFiles)
 
 void MainWindow::onUpdatePreview()
 {
+    startPreviewRender();
+}
+
+void MainWindow::startPreviewRender()
+{
     QListWidgetItem *current = m_fileList->currentItem();
     if (!current) {
         showStatus(tr("Please select a RAF file from the list."));
         return;
     }
-    const QString inputPath = listItemPath(current);
-
-    m_busy = true;
-    updateControls(true);
-    showStatus(tr("Rendering preview for %1...").arg(QFileInfo(inputPath).fileName()));
-    QCoreApplication::processEvents();
-
-    QString error;
-    superccd::SceneImagePtr scene;
-    if (!m_processor.renderScene(inputPath, currentSettings(), scene, error)) {
-        m_whiteBalancePickerButton->setChecked(false);
-        m_previewLabel->clearScene();
-        m_previewLabel->setText(tr("Preview failed."));
-        m_previewWindow->setWindowTitle(tr("Preview - Failed"));
-        showStatus(tr("Preview failed: %1").arg(error));
-        m_busy = false;
-        updateControls(false);
+    if (isPassiveItem(current)) {
         return;
     }
+    // Conversions and exports run on this thread with the controls locked; a
+    // preview asked for meanwhile is dropped.
+    if (m_busy) {
+        return;
+    }
+    if (m_rendering) {
+        m_renderPending = true;
+        m_renderSuperseded = true;
+        return;
+    }
+    const QString inputPath = listItemPath(current);
+    const ConversionSettings settings = currentSettings();
+    m_prefetchTimer->stop();
+    if (m_prefetching && m_prefetchPath != inputPath) {
+        // Another image is being developed in advance: this one comes first.
+        m_prefetchCancel = true;
+    }
 
-    const bool shouldResetViewport = !m_scene
+    m_rendering = true;
+    m_renderPending = false;
+    m_renderSuperseded = false;
+    showStatus(tr("Rendering preview for %1...").arg(QFileInfo(inputPath).fileName()));
+
+    QThread *thread = QThread::create([this, inputPath, settings]() {
+        QString error;
+        superccd::SceneImagePtr scene;
+        bool rendered = false;
+        {
+            const QMutexLocker locker(&m_processorMutex);
+            // Noise reduction takes about as long as everything before it.
+            // Unless the finished scene is at hand, the image is therefore
+            // shown without it first and replaced when it is done.
+            const bool reducesNoise =
+                settings.lumaNoiseReduction > 0.0 || settings.chromaNoiseReduction > 0.0;
+            bool skipFinal = false;
+            if (reducesNoise && !m_processor.hasFinishedScene(inputPath, settings)) {
+                ConversionSettings quickSettings = settings;
+                quickSettings.lumaNoiseReduction = 0.0;
+                quickSettings.chromaNoiseReduction = 0.0;
+                superccd::SceneImagePtr quickScene;
+                if (m_processor.renderScene(inputPath, quickSettings, quickScene, error, false)) {
+                    QMetaObject::invokeMethod(
+                        this, [this, inputPath, quickScene]() { onRenderStage(inputPath, quickScene); },
+                        Qt::QueuedConnection);
+                    // A newer request is waiting: its render replaces this one.
+                    skipFinal = m_renderSuperseded.load();
+                } else {
+                    skipFinal = true;
+                }
+            }
+            if (!skipFinal) {
+                error.clear();
+                rendered = m_processor.renderScene(inputPath, settings, scene, error);
+            }
+        }
+        if (!rendered) {
+            scene.reset();
+        }
+        QMetaObject::invokeMethod(
+            this, [this, inputPath, scene, error]() { onRenderFinished(inputPath, scene, error); },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    // The raw decoder keeps large objects on the stack: the default stack of a
+    // secondary thread (512 KB on macOS) is too small for it.
+    thread->setStackSize(kRenderThreadStackBytes);
+    m_renderThread = thread;
+    thread->start();
+}
+
+void MainWindow::showRenderedScene(superccd::SceneImagePtr scene, const QString &inputPath)
+{
+    bool shouldResetViewport = !m_scene
         || m_scene->width != scene->width
         || m_scene->height != scene->height
         || m_lastPreviewedInputPath != inputPath;
+    // The preview methods render the same image at different pixel sizes
+    // (12 MP and 6 MP). The zoom is a percentage of the image pixels, so it is
+    // converted here: the subject then keeps its size and place on screen.
+    if (m_scene && m_scenePath == inputPath && scene->width > 0 && scene->height > 0
+        && m_scene->width != scene->width) {
+        const double scale = static_cast<double>(m_scene->width) / scene->width;
+        const double heightScale = static_cast<double>(m_scene->height) / scene->height;
+        // Only for the same framing; a rotated preview has other proportions.
+        if (std::abs(scale - heightScale) < 0.02 * scale) {
+            const int zoom = std::clamp(
+                static_cast<int>(std::lround(m_previewZoomSlider->value() * scale)),
+                m_previewZoomSlider->minimum(), m_previewZoomSlider->maximum());
+            const QSignalBlocker sliderBlocker(m_previewZoomSlider);
+            const QSignalBlocker spinBoxBlocker(m_previewZoomSpinBox);
+            m_previewZoomSlider->setValue(zoom);
+            m_previewZoomSpinBox->setValue(zoom);
+            shouldResetViewport = false;
+        }
+    }
+    // Taken before the new scene resizes the canvas, which moves the scroll bars.
+    const QPointF viewCenter = previewViewCenter();
     setCurrentScene(std::move(scene), inputPath);
-    updatePreviewDisplay(!shouldResetViewport);
-    showStatus(tr("Preview updated."));
-    m_busy = false;
-    updateControls(false);
+    updatePreviewDisplay(!shouldResetViewport, shouldResetViewport ? nullptr : &viewCenter);
+}
+
+void MainWindow::onRenderStage(const QString &inputPath, superccd::SceneImagePtr scene)
+{
+    // The selection may have moved on while the worker was busy.
+    if (!m_fileList->currentItem() || listItemPath(m_fileList->currentItem()) != inputPath) {
+        return;
+    }
+    showRenderedScene(std::move(scene), inputPath);
+    updateControls(m_busy);
+    showStatus(tr("Reducing noise for %1...").arg(QFileInfo(inputPath).fileName()));
+}
+
+void MainWindow::onRenderFinished(const QString &inputPath, superccd::SceneImagePtr scene,
+                                  const QString &error)
+{
+    m_rendering = false;
+    const bool selected = m_fileList->currentItem()
+        && listItemPath(m_fileList->currentItem()) == inputPath;
+    if (scene && selected) {
+        showRenderedScene(std::move(scene), inputPath);
+        showStatus(tr("Preview updated."));
+    } else if (!scene && selected && !error.isEmpty()) {
+        m_whiteBalancePickerButton->setChecked(false);
+        m_previewLabel->clearScene();
+        m_originalCanvas->clearScene();
+        m_previewLabel->setText(tr("Preview failed."));
+        m_previewWindow->setWindowTitle(tr("Preview - Failed"));
+        showStatus(tr("Preview failed: %1").arg(error));
+    }
+    updateControls(m_busy);
+    if (m_renderPending) {
+        m_renderPending = false;
+        startPreviewRender();
+    } else if (selected && m_scene) {
+        m_prefetchTimer->start();
+    }
+}
+
+bool MainWindow::settingsForListItem(const QListWidgetItem *item,
+                                     ConversionSettings &settings) const
+{
+    const QString path = listItemPath(item);
+    if (path.isEmpty() || !m_imageSettingsManager) {
+        return false;
+    }
+    // As loadImageSettingsForCurrentFile() chooses them.
+    QJsonObject state = m_imageSettingsManager->loadImageSettings(path);
+    if (state.isEmpty()) {
+        state = m_presetManager->loadPreset(PresetManager::kDefaultPresetName);
+    }
+    if (state.isEmpty()) {
+        const QStringList presets = m_presetManager->availablePresets();
+        if (!presets.isEmpty()) {
+            state = m_presetManager->loadPreset(presets.first());
+        }
+    }
+    if (state.isEmpty()) {
+        // Such an image takes over what the controls hold when it is selected.
+        return false;
+    }
+    settings = asHeldByControls(conversionSettingsFromJson(state));
+    // What is not stored with the image comes from the controls, as in
+    // currentSettings(). The rotation is the one the camera recorded.
+    settings.previewMethod = currentPreviewMethod();
+    const int rotationIndex =
+        m_previewRotationCombo->findData(item->data(kItemPreviewRotationRole).toInt());
+    settings.previewRotation =
+        m_previewRotationCombo->itemData(rotationIndex >= 0 ? rotationIndex : 0).toInt();
+    settings.linearChromaSuppression = 1.0;
+    settings.exportPlaneImages = m_exportPlaneImagesCheckBox->isChecked();
+    return true;
+}
+
+void MainWindow::startPrefetch()
+{
+    if (m_busy || m_rendering || m_prefetching || !m_autoPreviewCheckBox->isChecked()
+        || m_centerView != CenterView::Preview || !hasCurrentPreview()) {
+        return;
+    }
+    // The neighbor in the direction of browsing, otherwise the one behind.
+    const int row = m_fileList->currentRow();
+    const QListWidgetItem *next = nullptr;
+    for (const int candidate : {row + m_browseStep, row - m_browseStep}) {
+        const QListWidgetItem *item = m_fileList->item(candidate);
+        if (item && !isPassiveItem(item)) {
+            next = item;
+            break;
+        }
+    }
+    ConversionSettings settings;
+    if (!next || !settingsForListItem(next, settings)) {
+        return;
+    }
+    const QString inputPath = listItemPath(next);
+    m_prefetching = true;
+    m_prefetchPath = inputPath;
+    m_prefetchCancel = false;
+    QThread *thread = QThread::create([this, inputPath, settings]() {
+        {
+            const QMutexLocker locker(&m_processorMutex);
+            QString error;
+            // A file that cannot be developed reports that when it is selected.
+            m_processor.prefetchScene(inputPath, settings, m_prefetchCancel, error);
+        }
+        QMetaObject::invokeMethod(this, [this]() { onPrefetchFinished(); }, Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->setStackSize(kRenderThreadStackBytes);
+    m_prefetchThread = thread;
+    thread->start();
+}
+
+void MainWindow::onPrefetchFinished()
+{
+    m_prefetching = false;
+    m_prefetchPath.clear();
+    // What the controls apply to could not be asked while the processor was busy.
+    updateControls(m_busy);
+}
+
+void MainWindow::cancelPrefetch()
+{
+    m_prefetchTimer->stop();
+    m_prefetchCancel = true;
+}
+
+void MainWindow::waitForRender()
+{
+    m_renderPending = false;
+    m_renderSuperseded = true;
+    if (m_renderThread) {
+        m_renderThread->wait();
+    }
+    cancelPrefetch();
+    if (m_prefetchThread) {
+        m_prefetchThread->wait();
+    }
+    if (m_catalogThread) {
+        m_catalogThread->wait();
+    }
+    if (m_tileThread) {
+        m_tileThread->wait();
+    }
+    m_referencePendingRaw.clear();
+    if (m_referenceThread) {
+        m_referenceThread->wait();
+    }
+    m_scopePending = false;
+    if (m_scopeThread) {
+        m_scopeThread->wait();
+    }
+    cancelListLoad();
+    if (m_listThread) {
+        m_listThread->wait();
+    }
+    if (m_otherFilesThread) {
+        m_otherFilesThread->wait();
+    }
+}
+
+MainWindow::~MainWindow()
+{
+    // The worker uses members of this window.
+    waitForRender();
 }
 
 void MainWindow::setCurrentScene(superccd::SceneImagePtr scene, const QString &inputPath)
 {
     m_scene = std::move(scene);
     m_previewLabel->setScene(m_scene);
+    m_originalCanvas->setScene(m_scene);
+    m_originalCanvas->setCursor(Qt::OpenHandCursor);
     setTemperatureKelvin(m_temperatureKelvin);
     m_lastPreviewedInputPath = inputPath;
+    m_scenePath = inputPath;
+    updateCompareReference();
     m_previewWindow->setWindowTitle(
         tr("Preview - %1").arg(QFileInfo(inputPath).fileName()));
     m_adjustedDisplayImage = QImage();
@@ -2094,7 +4980,12 @@ void MainWindow::onExportPreview()
         return;
     }
     if (resizing) {
-        PreviewImageProcessing::sharpen16(exportImage, sharpening);
+        // The radius follows the image to its exported size.
+        const double sigma = exportParams.sharpenGaussian
+            ? exportParams.sharpenRadius * m_scene->detailScale * exportImage.width()
+                  / std::max(m_scene->width, 1)
+            : 0.0;
+        PreviewImageProcessing::sharpen16(exportImage, sharpening, sigma);
     }
 
     SuperCCDMetadata exportMetadata;
@@ -2145,8 +5036,21 @@ void MainWindow::onExportPreview()
 
 void MainWindow::updateControls(bool busy)
 {
+    // A control that loses the keyboard focus by being disabled passes it on,
+    // and the scroll area of the settings scrolls to the control that receives
+    // it. The settings stay where the user left them instead.
+    QScrollBar *settingsScrollBar = m_settingsScrollArea->verticalScrollBar();
+    const int settingsScrollPosition = settingsScrollBar->value();
+    const auto keepSettingsPosition = qScopeGuard([settingsScrollBar, settingsScrollPosition]() {
+        settingsScrollBar->setValue(settingsScrollPosition);
+    });
     m_fileList->setEnabled(!busy);
-    m_outputFolder->setEnabled(!busy);
+    m_gridView->setEnabled(!busy);
+    m_folderPanel->setEnabled(!busy);
+    const bool ownOutputFolder = !m_outputInSourceFolderCheckBox->isChecked();
+    m_outputFolder->setEnabled(!busy && ownOutputFolder);
+    m_selectOutputFolderButton->setEnabled(!busy && ownOutputFolder);
+    m_outputInSourceFolderCheckBox->setEnabled(!busy);
     m_rTransitionStartSlider->setEnabled(!busy);
     m_rTransitionStartSpinBox->setEnabled(!busy);
     m_rTransitionDelaySlider->setEnabled(!busy);
@@ -2161,6 +5065,8 @@ void MainWindow::updateControls(bool busy)
         control.spinBox->setEnabled(!busy);
     }
     m_reconstructCheckBox->setEnabled(!busy);
+    m_sharpenMaskCombo->setEnabled(!busy);
+    updateSharpenControls();
     m_temperatureSlider->setEnabled(!busy);
     m_temperatureSpinBox->setEnabled(!busy);
     m_temperatureAsShotButton->setEnabled(!busy);
@@ -2174,8 +5080,10 @@ void MainWindow::updateControls(bool busy)
         && listItemPath(m_fileList->currentItem()) == m_lastPreviewedInputPath;
     m_exportPreviewButton->setEnabled(!busy && hasCurrentPreview);
     m_autoPreviewCheckBox->setEnabled(!busy);
-    m_convertCurrentButton->setEnabled(!busy && m_fileList->currentItem() != nullptr);
+    m_convertCurrentButton->setEnabled(!busy && m_fileList->currentItem() != nullptr
+                                       && !isPassiveItem(m_fileList->currentItem()));
     m_convertAllButton->setEnabled(!busy);
+    m_openInRawTherapeeCheckBox->setEnabled(!busy && m_rawTherapeeAvailable);
     bool anyF200 = false;
     for (int i = 0; i < m_fileList->count() && !anyF200; ++i) {
         anyF200 = m_fileList->item(i)->data(kItemIsF200RawRole).toBool();
@@ -2203,6 +5111,14 @@ void MainWindow::showPreviewWindow()
 
 void MainWindow::onShowExposureToolsToggled(bool enabled)
 {
+    if (!m_exposureToolsWindow->isWindow()) {
+        // Single-window layout: the tools are a panel above the settings.
+        m_exposureToolsWindow->setVisible(enabled);
+        if (enabled) {
+            pushExposureToolsFromCache();
+        }
+        return;
+    }
     if (enabled) {
         if (m_exposureToolsWindow->isMinimized()) {
             m_exposureToolsWindow->setWindowState(
@@ -2258,16 +5174,49 @@ void MainWindow::pushExposureToolsFromCache()
     const bool stale = m_adjustedDisplayImage.isNull()
         || m_scopeScene != m_scene
         || m_scopeParams != params;
-    if (stale) {
-        m_adjustedDisplayImage = PreviewImageProcessing::renderFull8(*m_scene, params);
-        m_scopeScene = m_scene;
-        m_scopeParams = params;
-    }
-    if (m_adjustedDisplayImage.isNull()) {
+    if (!stale) {
+        m_exposureToolsWindow->setSourceImage(
+            m_adjustedDisplayImage, currentPreviewVisibleRect());
         return;
     }
-    m_exposureToolsWindow->setSourceImage(
-        m_adjustedDisplayImage, currentPreviewVisibleRect());
+    // Rendering the whole scene takes a moment, so it is done off this thread.
+    // A change made meanwhile is picked up when the running one is done.
+    if (m_scopeRendering) {
+        m_scopePending = true;
+        return;
+    }
+    m_scopeRendering = true;
+    m_scopePending = false;
+    const superccd::SceneImagePtr scene = m_scene;
+    QThread *thread = QThread::create([this, scene, params]() {
+        const QImage image = PreviewImageProcessing::renderFull8(*scene, params);
+        QMetaObject::invokeMethod(
+            this, [this, scene, params, image]() { onScopeImageReady(scene, params, image); },
+            Qt::QueuedConnection);
+    });
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->setStackSize(kRenderThreadStackBytes);
+    m_scopeThread = thread;
+    thread->start();
+}
+
+void MainWindow::onScopeImageReady(superccd::SceneImagePtr scene,
+                                   const superccd::EditParams &params,
+                                   const QImage &image)
+{
+    m_scopeRendering = false;
+    const bool pending = m_scopePending;
+    m_scopePending = false;
+    // A result for a scene that is no longer shown is dropped.
+    if (scene == m_scene && !image.isNull()) {
+        m_adjustedDisplayImage = image;
+        m_scopeScene = scene;
+        m_scopeParams = params;
+        m_exposureToolsWindow->setSourceImage(image, currentPreviewVisibleRect());
+    }
+    if (pending) {
+        pushExposureToolsFromCache();
+    }
 }
 
 void MainWindow::onPreviewZoomChanged(int value)
@@ -2290,8 +5239,12 @@ void MainWindow::markDefectAt(const QPointF &canvasPosition)
     }
     const QPointF scenePoint = m_previewLabel->scenePosition(canvasPosition);
     QString message;
-    const bool marked = m_processor.markSensorDefect(listItemPath(current), currentSettings(), scenePoint.x(),
-                                                     scenePoint.y(), message);
+    bool marked = false;
+    {
+        const QMutexLocker processorLocker(&m_processorMutex);
+        marked = m_processor.markSensorDefect(listItemPath(current), currentSettings(),
+                                              scenePoint.x(), scenePoint.y(), message);
+    }
     if (marked) {
         if (!m_removeDefectsCheckBox->isChecked()) {
             message += tr(" Turn on Remove dead pixels to apply it.");
@@ -2312,9 +5265,19 @@ void MainWindow::updateImageControls()
     m_learnDefectsButton->setEnabled(!m_busy && m_fileList->count() > 0);
     m_clearDefectsButton->setEnabled(!m_busy && f200);
     // Controls that do nothing for the selected image are disabled.
+    // While the processor renders, the answer for this image from before is
+    // used; the controls are updated again when the render ends.
     SuperCCDProcessor::ControlRelevance relevance;
     if (current) {
-        relevance = m_processor.controlRelevance(listItemPath(current), currentSettings());
+        const QString path = listItemPath(current);
+        if (m_processorMutex.tryLock()) {
+            m_controlRelevance = m_processor.controlRelevance(path, currentSettings());
+            m_controlRelevancePath = path;
+            m_processorMutex.unlock();
+        }
+        if (m_controlRelevancePath == path) {
+            relevance = m_controlRelevance;
+        }
     }
     const bool enable = !m_busy;
     // F200EXR files have one develop (AMaZE on each pixel set, then the merge
@@ -2375,29 +5338,39 @@ void MainWindow::onWhiteBalancePickerToggled(bool enabled)
     }
 }
 
-void MainWindow::updatePreviewDisplay(bool preserveViewport)
+QPointF MainWindow::previewViewCenter() const
+{
+    const QSize contentSize = m_previewLabel->size();
+    const QSize viewportSize = m_previewScrollArea->viewport()->size();
+    if (contentSize.width() <= 0 || contentSize.height() <= 0) {
+        return QPointF(0.5, 0.5);
+    }
+    return QPointF(
+        (m_previewScrollArea->horizontalScrollBar()->value() + viewportSize.width() * 0.5)
+            / contentSize.width(),
+        (m_previewScrollArea->verticalScrollBar()->value() + viewportSize.height() * 0.5)
+            / contentSize.height());
+}
+
+void MainWindow::updatePreviewDisplay(bool preserveViewport, const QPointF *viewCenter)
 {
     if (!m_scene) {
         return;
     }
 
-    const QSize oldContentSize = m_previewLabel->size();
     const QSize viewportSize = m_previewScrollArea->viewport()->size();
-    const double oldCenterX = preserveViewport && oldContentSize.width() > 0
-        ? (static_cast<double>(m_previewScrollArea->horizontalScrollBar()->value()) + viewportSize.width() * 0.5)
-            / static_cast<double>(oldContentSize.width())
-        : 0.5;
-    const double oldCenterY = preserveViewport && oldContentSize.height() > 0
-        ? (static_cast<double>(m_previewScrollArea->verticalScrollBar()->value()) + viewportSize.height() * 0.5)
-            / static_cast<double>(oldContentSize.height())
-        : 0.5;
+    const QPointF center = viewCenter ? *viewCenter
+        : preserveViewport ? previewViewCenter()
+                           : QPointF(0.5, 0.5);
+    const double oldCenterX = center.x();
+    const double oldCenterY = center.y();
 
     const double zoom = static_cast<double>(m_previewZoomSlider->value()) / 100.0;
 
     const superccd::EditParams params = currentEditParams();
     m_previewLabel->setDisplayState(zoom, params);
-    m_previewLabel->setCursor(
-        m_whiteBalancePickerButton->isChecked() ? Qt::CrossCursor : Qt::OpenHandCursor);
+    m_originalCanvas->setDisplayState(zoom, superccd::EditParams());
+    m_previewLabel->setCursor(idlePreviewCursor());
 
     const int newHValue = static_cast<int>(
         oldCenterX * m_previewLabel->width() - viewportSize.width() * 0.5 + 0.5);
@@ -2405,6 +5378,7 @@ void MainWindow::updatePreviewDisplay(bool preserveViewport)
         oldCenterY * m_previewLabel->height() - viewportSize.height() * 0.5 + 0.5);
     m_previewScrollArea->horizontalScrollBar()->setValue(std::max(0, newHValue));
     m_previewScrollArea->verticalScrollBar()->setValue(std::max(0, newVValue));
+    syncOriginalScrollPosition();
 
     // The scopes rebuild a full image, so that is debounced: a continuous drag
     // coalesces into one rebuild per pause, while the canvas still updates live
@@ -2453,8 +5427,12 @@ QPointF MainWindow::previewCanvasPosition(
     QObject *watched,
     const QPointF &position) const
 {
-    if (watched == m_previewLabel) {
+    // Both canvases have the same size, so their coordinates are interchangeable.
+    if (watched == m_previewLabel || watched == m_originalCanvas) {
         return position;
+    }
+    if (watched == m_originalScrollArea->viewport()) {
+        return m_originalCanvas->mapFrom(m_originalScrollArea->viewport(), position.toPoint());
     }
     return m_previewLabel->mapFrom(
         m_previewScrollArea->viewport(),
@@ -2478,13 +5456,7 @@ void MainWindow::togglePreviewFitZoom(const QPointF &canvasPosition)
             static_cast<int>(std::lround(scenePoint.y() - pointer.y())));
         return;
     }
-    // The whole viewport, as it is without scroll bars.
-    const QSize available = m_previewScrollArea->maximumViewportSize();
-    const double fit = std::min(static_cast<double>(available.width()) / m_scene->width,
-                                static_cast<double>(available.height()) / m_scene->height);
-    m_previewZoomSlider->setValue(std::clamp(static_cast<int>(std::floor(fit * 100.0)),
-                                             m_previewZoomSlider->minimum(),
-                                             m_previewZoomSlider->maximum()));
+    fitPreviewToView();
 }
 
 bool MainWindow::hasCurrentPreview() const
@@ -2632,14 +5604,19 @@ void MainWindow::loadPreset(const QString &name)
         {
             const QSignalBlocker reconstructBlocker(m_reconstructCheckBox);
             m_reconstructCheckBox->setChecked(true);
+            const QSignalBlocker maskBlocker(m_sharpenMaskCombo);
+            m_sharpenMaskCombo->setCurrentIndex(0);
         }
+        updateSharpenControls();
         m_previewRotationCombo->setCurrentIndex(0);
         m_autoPreviewCheckBox->setChecked(kDefaultAutoPreview);
         m_previewMethodAmazeButton->setChecked(true);
         m_loadedPresetData = collectCurrentStateAsJson();
     } else {
         applyJsonPreset(jsonData);
-        m_loadedPresetData = jsonData;
+        // As the controls hold it, so that a preset saved before a setting
+        // existed does not count as changed.
+        m_loadedPresetData = collectCurrentStateAsJson();
     }
     m_presetModified = false;
     
@@ -2649,18 +5626,7 @@ void MainWindow::loadPreset(const QString &name)
 
 void MainWindow::applyJsonPreset(const QJsonObject &presetData)
 {
-    // Conversion settings
-    ConversionSettings settings;
-    settings.exportMode = ExportMode::RawCfa6MP;
-    settings.rTransitionStart = presetData.value(QStringLiteral("rTransitionStart")).toDouble(kDefaultMergeStart);
-    settings.rTransitionDelay = presetData.value(QStringLiteral("rTransitionDelay")).toDouble(kDefaultMergeWidth);
-    settings.rTransitionSmoothness = presetData.value(QStringLiteral("rTransitionSmoothness")).toDouble(0.5);
-    settings.rLumaNoiseReduction = presetData.value(QStringLiteral("rLumaNoiseReduction")).toDouble(0.0);
-    settings.chromaNoiseReduction = presetData.value(QStringLiteral("chromaNoiseReduction")).toDouble(0.5);
-    settings.lumaNoiseReduction = presetData.value(QStringLiteral("lumaNoiseReduction")).toDouble(0.5);
-    settings.removeDefects = presetData.value(QStringLiteral("removeDefects")).toBool(true);
-    settings.correctPreviewOutliers = presetData.value(QStringLiteral("correctPreviewOutliers")).toBool(false);
-    applyParameterSettings(settings);
+    applyParameterSettings(conversionSettingsFromJson(presetData));
 
     // Develop settings saved by versions before 2.0 used different keys and
     // units, so they do not apply here and such files open with neutral values.
@@ -2672,6 +5638,21 @@ void MainWindow::applyJsonPreset(const QJsonObject &presetData)
     const QSignalBlocker reconstructBlocker(m_reconstructCheckBox);
     m_reconstructCheckBox->setChecked(
         presetData.value(QStringLiteral("developReconstruct")).toBool(true));
+    {
+        const QSignalBlocker maskBlocker(m_sharpenMaskCombo);
+        m_sharpenMaskCombo->setCurrentIndex(m_sharpenMaskCombo->findData(
+            presetData.value(QStringLiteral("developSharpenGaussian")).toBool(false)));
+    }
+    updateSharpenControls();
+}
+
+void MainWindow::updateSharpenControls()
+{
+    // The radius belongs to the Gaussian mask; the classic one has none to set.
+    const bool gaussian = m_sharpenMaskCombo->currentData().toBool();
+    const DevelopControl &radius = developControl(Develop::SharpenRadius);
+    radius.slider->setEnabled(!m_busy && gaussian);
+    radius.spinBox->setEnabled(!m_busy && gaussian);
 }
 
 QJsonObject MainWindow::collectCurrentStateAsJson() const
@@ -2691,6 +5672,8 @@ QJsonObject MainWindow::collectCurrentStateAsJson() const
         presetData[QLatin1String(control.key)] = control.slider->value();
     }
     presetData[QStringLiteral("developReconstruct")] = m_reconstructCheckBox->isChecked();
+    presetData[QStringLiteral("developSharpenGaussian")] =
+        m_sharpenMaskCombo->currentData().toBool();
     presetData[QStringLiteral("developTemperatureKelvin")] = m_temperatureKelvin;
     return presetData;
 }
@@ -2700,47 +5683,43 @@ void MainWindow::loadImageSettingsForCurrentFile()
     if (!m_imageSettingsManager || !m_fileList->currentItem()) {
         return;
     }
-    
     const QString inputPath = listItemPath(m_fileList->currentItem());
     if (inputPath.isEmpty()) {
         return;
     }
-    
-    const QFileInfo fileInfo(inputPath);
-    const QString filename = fileInfo.fileName();
-    const QString inputFolder = fileInfo.absolutePath();
-    
-    // Use the input file's folder for settings storage
-    m_imageSettingsManager->setOutputFolder(inputFolder);
-    
-    // Check if per-image settings exist
-    if (m_imageSettingsManager->hasImageSettings(filename)) {
-        // Load and apply the per-image settings
-        QJsonObject imageSettings = m_imageSettingsManager->loadImageSettings(filename);
-        if (!imageSettings.isEmpty()) {
-            m_presetComboGuard = true;
-            applyJsonPreset(imageSettings);
-            m_presetComboGuard = false;
-            // Let markPresetModified() determine if asterisk should be shown
-            // by comparing current state against the selected preset
-            markPresetModified();
-            return;
-        }
+    ImageSettingsManager::removeLegacySettingsFile(QFileInfo(inputPath).absolutePath());
+
+    // From here on, changes belong to this image. The state is taken after the
+    // settings are applied, so that only a real change writes the sidecar.
+    const auto rememberState = [this, &inputPath]() {
+        m_savedImageState = collectCurrentStateAsJson();
+        m_savedImageStatePath = inputPath;
+    };
+
+    const QJsonObject imageSettings = m_imageSettingsManager->loadImageSettings(inputPath);
+    if (!imageSettings.isEmpty()) {
+        m_presetComboGuard = true;
+        applyJsonPreset(imageSettings);
+        m_presetComboGuard = false;
+        rememberState();
+        // Shows the asterisk when the state differs from the selected preset.
+        markPresetModified();
+        return;
     }
-    
-    // No per-image settings found: start from the immutable Default preset,
-    // rather than carrying over the previous image's current controls.
+
+    // No sidecar: start from the immutable Default preset, rather than
+    // carrying over the controls of the previous image.
     QJsonObject initialPreset =
         m_presetManager->loadPreset(PresetManager::kDefaultPresetName);
     if (initialPreset.isEmpty()) {
         const QStringList presets = m_presetManager->availablePresets();
-        if (presets.isEmpty()) {
-            return;
+        if (!presets.isEmpty()) {
+            initialPreset = m_presetManager->loadPreset(presets.first());
         }
-        initialPreset = m_presetManager->loadPreset(presets.first());
-        if (initialPreset.isEmpty()) {
-            return;
-        }
+    }
+    if (initialPreset.isEmpty()) {
+        rememberState();
+        return;
     }
 
     const int defaultPresetIndex =
@@ -2749,20 +5728,18 @@ void MainWindow::loadImageSettingsForCurrentFile()
         const QSignalBlocker blocker(m_presetCombo);
         m_presetCombo->setCurrentIndex(defaultPresetIndex);
     }
-    
+
     m_presetComboGuard = true;
     applyJsonPreset(initialPreset);
     m_presetComboGuard = false;
-    
+
     // Capture the current state after applying the preset (not the raw JSON from file)
     // This accounts for slider conversions and floating-point precision differences
     m_loadedPresetData = collectCurrentStateAsJson();
-    
+    rememberState();
+
     // Update the asterisk display (should remove it since we just loaded a preset)
     markPresetModified();
-    
-    // Save the selected preset as the initial per-image settings
-    m_imageSettingsManager->saveImageSettings(filename, m_loadedPresetData);
 }
 
 void MainWindow::saveImageSettingsForCurrentFile()
@@ -2770,22 +5747,73 @@ void MainWindow::saveImageSettingsForCurrentFile()
     if (!m_imageSettingsManager || !m_fileList->currentItem()) {
         return;
     }
-    
-    const QString inputPath = listItemPath(m_fileList->currentItem());
-    if (inputPath.isEmpty()) {
+    QListWidgetItem *item = m_fileList->currentItem();
+    const QString inputPath = listItemPath(item);
+    // Changes that arrive before the settings of this image are loaded belong
+    // to the image shown before.
+    if (inputPath.isEmpty() || inputPath != m_savedImageStatePath) {
         return;
     }
-    
-    const QFileInfo fileInfo(inputPath);
-    const QString filename = fileInfo.fileName();
-    const QString inputFolder = fileInfo.absolutePath();
-    
-    // Use the input file's folder for settings storage
-    m_imageSettingsManager->setOutputFolder(inputFolder);
-    
-    const QJsonObject currentSettings = collectCurrentStateAsJson();
-    
-    m_imageSettingsManager->saveImageSettings(filename, currentSettings);
+    const QJsonObject state = collectCurrentStateAsJson();
+    if (state == m_savedImageState) {
+        return;
+    }
+    if (m_imageSettingsManager->saveImageSettings(inputPath, state)) {
+        m_savedImageState = state;
+        m_sidecarWriteFailed = false;
+        updateDevelopBadge(item);
+    } else if (!m_sidecarWriteFailed) {
+        // Said once, not on every slider step.
+        m_sidecarWriteFailed = true;
+        showStatus(tr("The develop settings could not be saved to %1.")
+                       .arg(QDir::toNativeSeparators(ImageSettingsManager::sidecarPath(inputPath))));
+    }
+}
+
+void MainWindow::updateDevelopBadge(QListWidgetItem *item)
+{
+    QWidget *row = item ? m_fileList->itemWidget(item) : nullptr;
+    QLabel *badge = row ? row->findChild<QLabel *>(QStringLiteral("developBadge")) : nullptr;
+    if (!badge) {
+        return;
+    }
+    const QString path = listItemPath(item);
+    const bool hasSettings = m_imageSettingsManager->hasImageSettings(path);
+    if (item->data(kItemDevelopSettingsRole).toBool() != hasSettings) {
+        item->setData(kItemDevelopSettingsRole, hasSettings);
+    }
+    badge->setVisible(hasSettings);
+    badge->setToolTip(hasSettings
+                          ? tr("Has develop settings of its own (%1).")
+                                .arg(QFileInfo(ImageSettingsManager::sidecarPath(path)).fileName())
+                          : QString());
+}
+
+void MainWindow::removeDevelopSettings(const QString &path)
+{
+    if (!m_imageSettingsManager->removeImageSettings(path)) {
+        showStatus(tr("The develop settings of %1 could not be removed.")
+                       .arg(QFileInfo(path).fileName()));
+        return;
+    }
+    // The list shows the preview of the camera again; the stored snapshot is
+    // out of date now and is replaced by it.
+    m_snapshotPath.clear();
+    m_library.removeDeveloped(path);
+    const PreviewLibrary::Entry entry = listEntryForFile(path, nullptr);
+    for (int row = 0; row < m_fileList->count(); ++row) {
+        if (listItemPath(m_fileList->item(row)) == path) {
+            updateDevelopBadge(m_fileList->item(row));
+            setItemThumbnail(m_fileList->item(row), entry.preview);
+        }
+    }
+    // The selected image goes back to the Default preset.
+    if (m_fileList->currentItem() && listItemPath(m_fileList->currentItem()) == path) {
+        loadImageSettingsForCurrentFile();
+        queueAutoPreview();
+        updatePreviewDisplay();
+    }
+    showStatus(tr("Develop settings of %1 removed.").arg(QFileInfo(path).fileName()));
 }
 
 void MainWindow::onPresetSelected(int index)
@@ -2987,6 +6015,8 @@ superccd::EditParams MainWindow::currentEditParams() const
     params.vibrance = developValue(Develop::Vibrance);
     params.saturation = developValue(Develop::Saturation);
     params.sharpenAmount = developValue(Develop::SharpenAmount);
+    params.sharpenGaussian = m_sharpenMaskCombo->currentData().toBool();
+    params.sharpenRadius = developValue(Develop::SharpenRadius);
     params.reconstructHighlights = m_reconstructCheckBox->isChecked();
     params.reconstructThreshold = developValue(Develop::ReconstructThreshold);
     params.reconstructNeutralize = developValue(Develop::ReconstructNeutralize);
