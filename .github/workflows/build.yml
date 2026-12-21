@@ -44,10 +44,11 @@ jobs:
           cp -r build/presets dist/superccd2dng/
           cp LICENSE THIRD_PARTY_NOTICES.md dist/superccd2dng/
           tar -C dist -czf superccd2dng-linux-${{ matrix.arch }}.tar.gz superccd2dng
+      # Uploaded as it is: the action would otherwise put the archive into a zip.
       - uses: actions/upload-artifact@v7
         with:
-          name: superccd2dng-linux-${{ matrix.arch }}
           path: superccd2dng-linux-${{ matrix.arch }}.tar.gz
+          archive: false
 
   macos:
     name: macOS (${{ matrix.arch }})
@@ -101,10 +102,14 @@ jobs:
            && make -j4 && sudo make install)
       - name: Build and package
         run: ./build_macos.sh package
+      # The script names the zip after the version only; both architectures
+      # upload one, and an artifact that is not archived is named after its file.
+      - name: Name the package after the architecture
+        run: mv dist-macos/superccd2dng-macos-*.zip superccd2dng-macos-${{ matrix.arch }}.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: superccd2dng-macos-${{ matrix.arch }}
-          path: dist-macos/*.zip
+          path: superccd2dng-macos-${{ matrix.arch }}.zip
+          archive: false
 
   windows:
     name: Windows (x64, MSVC)
