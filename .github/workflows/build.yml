@@ -21,6 +21,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - name: Read the version
+        run: echo "VERSION=$(sed -n 's/^project(superccd2dng VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -43,11 +45,11 @@ jobs:
           cp build/superccd2dng dist/superccd2dng/
           cp -r build/presets dist/superccd2dng/
           cp LICENSE THIRD_PARTY_NOTICES.md dist/superccd2dng/
-          tar -C dist -czf superccd2dng-linux-${{ matrix.arch }}.tar.gz superccd2dng
+          tar -C dist -czf superccd2dng-linux-${{ matrix.arch }}-${{ env.VERSION }}.tar.gz superccd2dng
       # Uploaded as it is: the action would otherwise put the archive into a zip.
       - uses: actions/upload-artifact@v7
         with:
-          path: superccd2dng-linux-${{ matrix.arch }}.tar.gz
+          path: superccd2dng-linux-${{ matrix.arch }}-${{ env.VERSION }}.tar.gz
           archive: false
 
   macos:
@@ -63,6 +65,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - name: Read the version
+        run: echo "VERSION=$(sed -n 's/^project(superccd2dng VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
       # Qt comes from the Qt Company's binaries: Homebrew has no bottles for
       # Intel Macs any more and would build Qt from source for hours.
       - name: Install Qt
@@ -105,10 +109,10 @@ jobs:
       # The script names the zip after the version only; both architectures
       # upload one, and an artifact that is not archived is named after its file.
       - name: Name the package after the architecture
-        run: mv dist-macos/superccd2dng-macos-*.zip superccd2dng-macos-${{ matrix.arch }}.zip
+        run: mv dist-macos/superccd2dng-macos-*.zip superccd2dng-macos-${{ matrix.arch }}-${{ env.VERSION }}.zip
       - uses: actions/upload-artifact@v7
         with:
-          path: superccd2dng-macos-${{ matrix.arch }}.zip
+          path: superccd2dng-macos-${{ matrix.arch }}-${{ env.VERSION }}.zip
           archive: false
 
   windows:
@@ -119,6 +123,9 @@ jobs:
       VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
     steps:
       - uses: actions/checkout@v7
+      - name: Read the version
+        shell: bash
+        run: echo "VERSION=$(sed -n 's/^project(superccd2dng VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -157,5 +164,5 @@ jobs:
           copy THIRD_PARTY_NOTICES.md dist\superccd2dng\
       - uses: actions/upload-artifact@v7
         with:
-          name: superccd2dng-windows-x64
+          name: superccd2dng-windows-x64-${{ env.VERSION }}
           path: dist/superccd2dng
