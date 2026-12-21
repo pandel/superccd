@@ -62,8 +62,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install dependencies
-        run: brew install qt libraw libtiff
+      # Qt comes from the Qt Company's binaries: Homebrew has no bottles for
+      # Intel Macs any more and would build Qt from source for hours.
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          cache: true
+      - name: Install LibRaw and LibTIFF
+        run: brew install libraw libtiff
       - name: Build and package
         run: ./build_macos.sh package
       - uses: actions/upload-artifact@v7
