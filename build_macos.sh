@@ -351,7 +351,17 @@ EOF
     
     # Deploy Qt frameworks
     info "Deploying Qt frameworks..."
-    local macdeployqt_args=("$app_bundle" -verbose=1 -no-codesign -no-plugins)
+    local macdeployqt_bin=""
+    if command -v macdeployqt &> /dev/null; then
+        macdeployqt_bin="macdeployqt"
+    elif [ -f "/opt/homebrew/opt/qt@6/bin/macdeployqt" ]; then
+        macdeployqt_bin="/opt/homebrew/opt/qt@6/bin/macdeployqt"
+    fi
+    local macdeployqt_args=("$app_bundle" -verbose=1 -no-plugins)
+    # Older Qt versions do not know -no-codesign and stop at it.
+    if [ -n "$macdeployqt_bin" ] && "$macdeployqt_bin" -h 2>&1 | grep -q -- "-no-codesign"; then
+        macdeployqt_args+=(-no-codesign)
+    fi
     if [ -d "/opt/homebrew/lib" ]; then
         macdeployqt_args+=(-libpath="/opt/homebrew/lib")
     fi
@@ -359,16 +369,24 @@ EOF
         macdeployqt_args+=(-libpath="/usr/local/lib")
     fi
 
-    if command -v macdeployqt &> /dev/null; then
-        macdeployqt "${macdeployqt_args[@]}" || warn "macdeployqt failed. You may need to manually configure Qt."
-    elif [ -f "/opt/homebrew/opt/qt@6/bin/macdeployqt" ]; then
-        "/opt/homebrew/opt/qt@6/bin/macdeployqt" "${macdeployqt_args[@]}" || warn "macdeployqt failed."
+    if [ -n "$macdeployqt_bin" ]; then
+        "$macdeployqt_bin" "${macdeployqt_args[@]}" || warn "macdeployqt failed. You may need to manually configure Qt."
     else
         warn "macdeployqt not found. Qt frameworks may not be properly deployed."
     fi
 
     local qt_plugin_dir=""
-    local qt_plugin_candidates=(
+    local qt_plugin_candidates=()
+    # The Qt that was built against comes first: a Qt outside Homebrew, such
+    # as the one of the Qt installer, keeps its plugins in its own folder.
+    local qmake_bin
+    for qmake_bin in qmake6 qmake; do
+        if command -v "$qmake_bin" &> /dev/null; then
+            qt_plugin_candidates+=("$("$qmake_bin" -query QT_INSTALL_PLUGINS 2> /dev/null)")
+            break
+        fi
+    done
+    qt_plugin_candidates+=(
         "/opt/homebrew/share/qt/plugins"
         "/usr/local/share/qt/plugins"
         "/opt/homebrew/opt/qtbase/share/qt/plugins"
